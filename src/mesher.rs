@@ -1,5 +1,5 @@
 use crate::anvil::{BlockState, VoxelGrid};
-use crate::assets::{split_namespaced, BiomeColormaps, FaceDir, ModelElement, ObjTri, ResolvedBlockModel};
+use crate::assets::{split_namespaced, BiomeColormaps, FaceDir, ModelElement, ResolvedBlockModel};
 use crate::atlas::{
     tint_source, effective_biome_tint_with_colormaps, sign_base_key, RenderBucket, SignAtlas, TexRequestKey,
     TextureAtlas, UvRect,
@@ -81,8 +81,6 @@ pub struct ChunkMesh {
     pub solid_tris: Vec<MeshTri>,       // terrain_opaque + terrain_cutout + sign_atlas
     pub foliage_tris: Vec<MeshTri>,     // optional separated distant decorative vegetation
     pub translucent_tris: Vec<MeshTri>, // terrain_translucent
-    #[allow(dead_code)]
-    pub has_cutout: bool,
     pub stats: MeshStats,
 }
 
@@ -142,7 +140,6 @@ pub struct ExtractedFeatures {
     pub doors: Vec<InteractableDoor>,
     pub door_block_names: HashSet<String>,
     pub door_voxels: HashSet<(i32, i32, i32)>,
-    pub flat_water_voxels: HashSet<(i32, i32, i32)>,
     pub skip_mesh_bits: Vec<u64>,
     pub buttons: Vec<InteractableButton>,
     pub lights: Vec<BlockLight>,
@@ -454,6 +451,7 @@ const CULL_WATER_HOST: u16 = 1 << 8;
 const CULL_BOTTOM_SLAB: u16 = 1 << 9;
 const CULL_TOP_SLAB: u16 = 1 << 10;
 const CULL_SLAB: u16 = CULL_BOTTOM_SLAB | CULL_TOP_SLAB;
+const CULL_SLAB_OR_STAIRS: u16 = 1 << 11;
 
 #[derive(Clone, Copy)]
 struct PaletteCullInfo {
@@ -479,7 +477,7 @@ fn face_dir_bit(dir: FaceDir) -> u8 {
 
 /// Returns true for small decorative non-structural plants suitable for separate distant culling.
 /// Never matches grass_block, dirt, leaves, logs, crops, vines, or potted plants.
-pub fn is_distant_foliage_block(state: &BlockState) -> bool {
+fn is_distant_foliage_block(state: &BlockState) -> bool {
     if state.is_air || state.is_water_tag {
         return false;
     }
@@ -653,6 +651,9 @@ fn build_palette_cull_info(palette: &[BlockState], palette_occluder: &[bool]) ->
             }
             if palette_occluder.get(pid).copied().unwrap_or(false) {
                 flags |= CULL_OCCLUDER;
+            }
+            if s.ends_with("_slab") || s.ends_with("_stairs") {
+                flags |= CULL_SLAB_OR_STAIRS;
             }
 
             let snow_layers = if s == "snow" {
@@ -845,11 +846,7 @@ struct PaletteFeatMeta {
     is_fence_gate: bool,
     is_trapdoor: bool,
     is_trigger: bool,
-    is_flat_water_candidate: bool,
-    is_flowing_water: bool,
     is_occluder: bool,
-    contains_flat_water: bool,
-    below_ok_for_flat_water: bool,
     light_spec: Option<(&'static str, i32, u8)>,
 }
 
@@ -949,7 +946,6 @@ struct SliceFeatureAcc {
     doors: Vec<InteractableDoor>,
     door_block_names: HashSet<String>,
     door_voxels: Vec<(i32, i32, i32)>,
-    flat_water_voxels: Vec<(i32, i32, i32)>,
     raw_triggers: Vec<([i32; 3], InteractableButton)>,
     raw_lights: Vec<RawLightCandidate>,
     seen_pid_biome: Vec<u64>,
@@ -961,7 +957,6 @@ impl SliceFeatureAcc {
             doors: Vec::new(),
             door_block_names: HashSet::new(),
             door_voxels: Vec::new(),
-            flat_water_voxels: Vec::new(),
             raw_triggers: Vec::new(),
             raw_lights: Vec::new(),
             blends: HashMap::new(),
@@ -979,7 +974,6 @@ impl SliceFeatureAcc {
         self.doors.extend(other.doors);
         self.door_block_names.extend(other.door_block_names);
         self.door_voxels.extend(other.door_voxels);
-        self.flat_water_voxels.extend(other.flat_water_voxels);
         self.raw_triggers.extend(other.raw_triggers);
         self.raw_lights.extend(other.raw_lights);
         for (dst, src) in self.seen_pid_biome.iter_mut().zip(other.seen_pid_biome.iter()) {
@@ -989,7 +983,7 @@ impl SliceFeatureAcc {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn extract_features_and_requests(
     grid: &VoxelGrid,
     models: &[ResolvedBlockModel],
@@ -1042,19 +1036,6 @@ pub fn extract_features_and_requests_with_colormaps(
             let seen_start = seen_bits;
             seen_bits += biome_count;
             let sname = bs.short_name();
-            let is_occluder = is_full_opaque_occluder(bs);
-            let is_flat_water_candidate = crate::collision::is_water_brush_eligible(bs)
-                || matches!(sname, "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant");
-            let is_flowing_water = bs.is_water_tag
-                && bs
-                    .prop("level")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(0)
-                    >= 1;
-            let contains_flat_water = is_flat_water_candidate
-                || is_occluder
-                || matches!(sname, "farmland" | "dirt_path");
-            let below_ok_for_flat_water = bs.is_water_tag || is_occluder || !bs.is_air;
             PaletteFeatMeta {
                 seen_start,
                 blend,
@@ -1064,11 +1045,7 @@ pub fn extract_features_and_requests_with_colormaps(
                 is_fence_gate: sname.ends_with("_fence_gate"),
                 is_trapdoor: sname.ends_with("_trapdoor"),
                 is_trigger: sname.ends_with("_button") || sname == "lever",
-                is_flat_water_candidate,
-                is_flowing_water,
-                is_occluder,
-                contains_flat_water,
-                below_ok_for_flat_water,
+                is_occluder: is_full_opaque_occluder(bs),
                 light_spec: block_light_spec(bs),
             }
         })
@@ -1091,11 +1068,10 @@ pub fn extract_features_and_requests_with_colormaps(
                         if pm.is_air {
                             continue;
                         }
-                        let bs = &grid.palette[pid];
-                        let sname = bs.short_name();
 
                         // Doors
                         if pm.is_door {
+                            let bs = &grid.palette[pid];
                             acc.door_voxels.push((wx, wy, wz));
                             acc.door_block_names.insert(bs.name.clone());
                             let half = bs.prop("half").unwrap_or("lower");
@@ -1155,6 +1131,7 @@ pub fn extract_features_and_requests_with_colormaps(
 
                         // Fence gates
                         if pm.is_fence_gate {
+                            let bs = &grid.palette[pid];
                             acc.door_voxels.push((wx, wy, wz));
                             acc.door_block_names.insert(bs.name.clone());
                             let facing = bs.prop("facing").unwrap_or("north").to_string();
@@ -1180,6 +1157,7 @@ pub fn extract_features_and_requests_with_colormaps(
 
                         // Trapdoors (interactive func_door_rotating around X/Y axis)
                         if pm.is_trapdoor {
+                            let bs = &grid.palette[pid];
                             acc.door_voxels.push((wx, wy, wz));
                             acc.door_block_names.insert(bs.name.clone());
                             let facing = bs.prop("facing").unwrap_or("north").to_string();
@@ -1205,6 +1183,8 @@ pub fn extract_features_and_requests_with_colormaps(
 
                         // Buttons & Levers (collected and proximity-filtered against doors/gates below)
                         if pm.is_trigger {
+                            let bs = &grid.palette[pid];
+                            let sname = bs.short_name();
                             acc.door_block_names.insert(bs.name.clone());
                             let (_, short) = split_namespaced(&bs.name);
                             let is_lever = sname == "lever";
@@ -1273,36 +1253,10 @@ pub fn extract_features_and_requests_with_colormaps(
                             ));
                         }
 
-                        // Contained flat water pool voxels (rendered as BSP water brushes)
-                        if pm.is_flat_water_candidate {
-                            let above_flowing = gy + 1 < sy
-                                && pal_meta[grid.blocks[((gy + 1) * sz + gz) * sx + gx] as usize]
-                                    .is_flowing_water;
-                            let below_ok = if gy > 0 {
-                                pal_meta[grid.blocks[((gy - 1) * sz + gz) * sx + gx] as usize]
-                                    .below_ok_for_flat_water
-                            } else {
-                                wy == c.min_y
-                            };
-                            if !above_flowing && below_ok {
-                                let open_x_pos = gx + 1 < sx
-                                    && !pal_meta[grid.blocks[row + gx + 1] as usize].contains_flat_water;
-                                let open_x_neg = gx > 0
-                                    && !pal_meta[grid.blocks[row + gx - 1] as usize].contains_flat_water;
-                                let open_z_pos = gz + 1 < sz
-                                    && !pal_meta[grid.blocks[(gy * sz + gz + 1) * sx + gx] as usize]
-                                        .contains_flat_water;
-                                let open_z_neg = gz > 0
-                                    && !pal_meta[grid.blocks[(gy * sz + gz - 1) * sx + gx] as usize]
-                                        .contains_flat_water;
-                                if !(open_x_pos || open_x_neg || open_z_pos || open_z_neg) {
-                                    acc.flat_water_voxels.push((wx, wy, wz));
-                                }
-                            }
-                        }
-
                         // Block lights (offset emitters cleanly out of opaque model geometry into open air)
                         if let Some((col, br, prio)) = pm.light_spec {
+                            let bs = &grid.palette[pid];
+                            let sname = bs.short_name();
                             let mut lx = wx as f64 + 0.5;
                             let mut ly = wy as f64 + 0.55;
                             let mut lz = wz as f64 + 0.5;
@@ -1459,7 +1413,6 @@ pub fn extract_features_and_requests_with_colormaps(
     feat.doors = acc.doors;
     feat.door_block_names = acc.door_block_names;
     feat.door_voxels = acc.door_voxels.into_iter().collect();
-    feat.flat_water_voxels = acc.flat_water_voxels.into_iter().collect();
     let mut raw_triggers = acc.raw_triggers;
 
     for pid in 0..grid.palette.len() {
@@ -2174,15 +2127,17 @@ fn compute_chunk_open_air_origin(
         let mut na_y = 0.0f64;
         let mut na_z = 0.0f64;
         let mut na_cnt = 0usize;
-        for gz in z0..z1 {
-            let wz = c.min_z + gz as i32;
-            for gx in x0..x1 {
-                let wx = c.min_x + gx as i32;
-                for gy in y0..y1 {
-                    let pid = grid.blocks[(gy * sz + gz) * sx + gx] as usize;
+        for gy in y0..y1 {
+            let wy = c.min_y + gy as i32;
+            let slice_off = gy * sz;
+            for gz in z0..z1 {
+                let wz = c.min_z + gz as i32;
+                let row = (slice_off + gz) * sx;
+                for gx in x0..x1 {
+                    let pid = grid.blocks[row + gx] as usize;
                     if !grid.palette[pid].is_air {
-                        na_x += wx as f64 + 0.5;
-                        na_y += (c.min_y + gy as i32) as f64 + 0.5;
+                        na_x += (c.min_x + gx as i32) as f64 + 0.5;
+                        na_y += wy as f64 + 0.5;
                         na_z += wz as f64 + 0.5;
                         na_cnt += 1;
                     }
@@ -2211,8 +2166,18 @@ fn compute_chunk_open_air_origin(
 struct BakedBiomeFace {
     uvs: [[f32; 2]; 4],
     mat_name: Cow<'static, str>,
+    is_terrain_opaque: bool,
     is_translucent: bool,
     is_cutout: bool,
+}
+
+#[derive(Clone)]
+struct BakedObjTri {
+    positions: [[f32; 3]; 3],
+    norm_src: [[f32; 3]; 3],
+    uv: [[f32; 2]; 3],
+    material: &'static str,
+    is_translucent: bool,
 }
 
 #[derive(Clone)]
@@ -2237,7 +2202,7 @@ enum BakedModel {
         needs_biome: bool,
         can_skip_interior: bool,
     },
-    Obj(Vec<ObjTri>),
+    Obj(Vec<BakedObjTri>),
     Empty,
 }
 
@@ -2397,6 +2362,7 @@ fn append_water_overlay_faces(baked_faces: &mut Vec<BakedFace>) {
             per_biome: vec![BakedBiomeFace {
                 uvs: WATER_UVS,
                 mat_name: Cow::Borrowed("mc_water_still"),
+                is_terrain_opaque: false,
                 is_translucent: true,
                 is_cutout: false,
             }],
@@ -2675,7 +2641,36 @@ fn bake_palette_models(
             }
             let has_water_overlay = !bs.is_water_tag && is_water_host(bs);
             let els = match models.get(pid) {
-                Some(ResolvedBlockModel::Obj(tris)) => return BakedModel::Obj(tris.clone()),
+                Some(ResolvedBlockModel::Obj(tris)) => {
+                    let mut uv_cache: HashMap<&str, crate::atlas::UvRect> = HashMap::new();
+                    let baked_tris = tris
+                        .iter()
+                        .map(|ot| {
+                            let uv_rect = *uv_cache.entry(ot.texture.as_str()).or_insert_with(|| {
+                                atlas.get_or_default(&TexRequestKey {
+                                    tex_ref: ot.texture.clone(),
+                                    tint_rgb: None,
+                                })
+                            });
+                            BakedObjTri {
+                                positions: ot.positions,
+                                norm_src: [
+                                    mc_normal_to_source(ot.normals[0]),
+                                    mc_normal_to_source(ot.normals[1]),
+                                    mc_normal_to_source(ot.normals[2]),
+                                ],
+                                uv: [
+                                    uv_rect.map_uv(wrap_obj_uv(ot.uvs[0][0]), 1.0 - wrap_obj_uv(ot.uvs[0][1])),
+                                    uv_rect.map_uv(wrap_obj_uv(ot.uvs[1][0]), 1.0 - wrap_obj_uv(ot.uvs[1][1])),
+                                    uv_rect.map_uv(wrap_obj_uv(ot.uvs[2][0]), 1.0 - wrap_obj_uv(ot.uvs[2][1])),
+                                ],
+                                material: uv_rect.bucket.material_name(),
+                                is_translucent: uv_rect.bucket == RenderBucket::TerrainTranslucent,
+                            }
+                        })
+                        .collect();
+                    return BakedModel::Obj(baked_tris);
+                }
                 Some(ResolvedBlockModel::Elements(els)) => els.as_slice(),
                 _ if has_water_overlay => &[],
                 _ => return BakedModel::Empty,
@@ -2879,6 +2874,7 @@ fn bake_palette_models(
                                         } else {
                                             "mc_water_flow"
                                         }),
+                                        is_terrain_opaque: false,
                                         is_translucent: true,
                                         is_cutout: false,
                                     }],
@@ -2916,6 +2912,7 @@ fn bake_palette_models(
                                                 map_standalone(face_uvs[3][0], face_uvs[3][1]),
                                             ],
                                             mat_name: Cow::Owned(anim_name.clone()),
+                                            is_terrain_opaque: false,
                                             is_translucent: *anim_bucket == RenderBucket::TerrainTranslucent,
                                             is_cutout: matches!(
                                                 *anim_bucket,
@@ -2933,18 +2930,20 @@ fn bake_palette_models(
                                         } else {
                                             uv_rect.bucket
                                         };
-                                        per_biome.push(BakedBiomeFace {
+                                            let mat_name = if is_zero_thick_pair && eff_bucket == RenderBucket::TerrainTranslucent {
+                                                "terrain_glass_sheet"
+                                            } else {
+                                                eff_bucket.material_name()
+                                            };
+                                            per_biome.push(BakedBiomeFace {
                                             uvs: [
                                                 uv_rect.map_uv(face_uvs[0][0], face_uvs[0][1]),
                                                 uv_rect.map_uv(face_uvs[1][0], face_uvs[1][1]),
                                                 uv_rect.map_uv(face_uvs[2][0], face_uvs[2][1]),
                                                 uv_rect.map_uv(face_uvs[3][0], face_uvs[3][1]),
                                             ],
-                                            mat_name: Cow::Borrowed(if is_zero_thick_pair && eff_bucket == RenderBucket::TerrainTranslucent {
-                                                "terrain_glass_sheet"
-                                            } else {
-                                                eff_bucket.material_name()
-                                            }),
+                                            mat_name: Cow::Borrowed(mat_name),
+                                            is_terrain_opaque: mat_name == "terrain_opaque",
                                             is_translucent: eff_bucket == RenderBucket::TerrainTranslucent,
                                             is_cutout: matches!(
                                                 eff_bucket,
@@ -3097,11 +3096,8 @@ fn compute_fluid_block_corners(
                 let h = 14.2 / 16.0;
                 sum += h * 10.0;
                 weight += 10.0;
-            } else if (ninfo.flags & CULL_OCCLUDER) == 0 {
-                let sname = grid.palette[npid].short_name();
-                if !sname.ends_with("_slab") && !sname.ends_with("_stairs") {
-                    weight += 1.0;
-                }
+            } else if (ninfo.flags & (CULL_OCCLUDER | CULL_SLAB_OR_STAIRS)) == 0 {
+                weight += 1.0;
             }
         }
         out[ci] = if full_corner {
@@ -3251,7 +3247,7 @@ where
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn stream_world_chunks_with_snapshot<T: Send, F>(
     grid: &VoxelGrid,
@@ -3269,7 +3265,7 @@ pub fn stream_world_chunks_with_snapshot<T: Send, F>(
 where
     F: Fn(ChunkMesh) -> Result<T, String> + Sync,
 {
-    stream_world_chunks_with_snapshot_and_colormaps(
+    stream_world_chunks_with_options(
         grid,
         models,
         atlas,
@@ -3281,6 +3277,10 @@ where
         chunk_size,
         animated_mats,
         None,
+        MesherOptions {
+            optimize_distant_foliage: false,
+            ..MesherOptions::default()
+        },
         emit_chunk,
     )
 }
@@ -3376,44 +3376,7 @@ fn compute_reachable_voxels(
     visited
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn stream_world_chunks_with_snapshot_and_colormaps<T: Send, F>(
-    grid: &VoxelGrid,
-    models: &[ResolvedBlockModel],
-    atlas: &TextureAtlas,
-    sign_atlas: &SignAtlas,
-    features: &ExtractedFeatures,
-    snapshot: Option<&crate::snapshot::LoadedModSnapshot>,
-    origin_mc: [f64; 3],
-    scale: f64,
-    chunk_size: usize,
-    animated_mats: &HashMap<TexRequestKey, (String, RenderBucket)>,
-    colormaps: Option<&BiomeColormaps>,
-    emit_chunk: F,
-) -> Result<Vec<T>, String>
-where
-    F: Fn(ChunkMesh) -> Result<T, String> + Sync,
-{
-    stream_world_chunks_with_options(
-        grid,
-        models,
-        atlas,
-        sign_atlas,
-        features,
-        snapshot,
-        origin_mc,
-        scale,
-        chunk_size,
-        animated_mats,
-        colormaps,
-        MesherOptions {
-            optimize_distant_foliage: false,
-            ..MesherOptions::default()
-        },
-        emit_chunk,
-    )
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn stream_world_chunks_with_options<T: Send, F>(
     grid: &VoxelGrid,
@@ -3559,6 +3522,13 @@ where
         }).collect(),
         _ => Vec::new(),
     }).collect();
+    let mut blends_by_pid: Vec<&[Vegetation]> = vec![&[]; grid.palette.len()];
+    for (&pid, v) in &features.blends {
+        if pid < blends_by_pid.len() {
+            blends_by_pid[pid] = v.as_slice();
+        }
+    }
+    let slice_sz = sx * sz;
     let has_skip_bits = !features.skip_mesh_bits.is_empty();
     let has_native_water_bits = !native_water_bits.is_empty();
     let mut snap_bits: Vec<u64> = Vec::new();
@@ -3616,30 +3586,16 @@ where
             let z0 = (cz_i as usize) * cs;
             let z1 = (z0 + cs).min(sz);
 
-            let origin_source = compute_chunk_open_air_origin(
-                grid,
-                &palette_occluder,
-                x0,
-                x1,
-                y0,
-                y1,
-                z0,
-                z1,
-                origin_mc,
-                scale,
-            );
-
             let mut solid_tris = Vec::new();
             let mut foliage_tris = Vec::new();
             let mut translucent_tris = Vec::new();
-            let mut has_cutout = false;
             let mut stats = MeshStats::default();
             let mut bmin = [f64::INFINITY; 3];
             let mut bmax = [f64::NEG_INFINITY; 3];
 
             let cw = x1 - x0;
             let cd = z1 - z0;
-            let mut flat_water_mask = vec![false; cw * cd];
+            let mut flat_water_mask: Vec<bool> = Vec::new();
 
             if y0 == 0 {
                 if let Some(s_rect) = seal_uv_rect {
@@ -3762,7 +3718,6 @@ where
                                                         (Cow::Borrowed("terrain_translucent"), true)
                                                     }
                                                     crate::snapshot::SnapshotRenderLayer::Cutout => {
-                                                        has_cutout = true;
                                                         (Cow::Borrowed("terrain_cutout"), false)
                                                     }
                                                     crate::snapshot::SnapshotRenderLayer::Solid => {
@@ -3773,7 +3728,6 @@ where
                                                             RenderBucket::TerrainCutout
                                                             | RenderBucket::TerrainCutoutCull
                                                             | RenderBucket::TerrainLeaves => {
-                                                                has_cutout = true;
                                                                 (Cow::Borrowed(uv_rect.bucket.material_name()), false)
                                                             }
                                                             RenderBucket::TerrainOpaque => {
@@ -3836,12 +3790,13 @@ where
                             }
                         }
                         let pid = grid.blocks[v_idx] as usize;
-                        if pid == grid.air_id as usize || grid.palette[pid].is_air {
+                        let self_cull = cull_info[pid];
+                        if (self_cull.flags & CULL_AIR) != 0 {
                             continue;
                         }
                         let is_native_water = has_native_water_bits
                             && ((native_water_bits[v_idx >> 6] >> (v_idx & 63)) & 1) != 0;
-                        if is_native_water && grid.palette[pid].is_water_tag {
+                        if is_native_water && (self_cull.flags & CULL_WATER) != 0 {
                             continue;
                         }
 
@@ -3853,7 +3808,6 @@ where
                                 wy,
                                 wz,
                                 sign_atlas,
-                                atlas,
                                 origin_mc,
                                 scale,
                                 &mut solid_tris,
@@ -3886,14 +3840,13 @@ where
                                     let opaque = |idx: usize| palette_occluder[grid.blocks[idx] as usize];
                                     if opaque(v_idx - 1) && opaque(v_idx + 1)
                                         && opaque(v_idx - sx) && opaque(v_idx + sx)
-                                        && opaque(v_idx - sx * sz) && opaque(v_idx + sx * sz)
+                                        && opaque(v_idx - slice_sz) && opaque(v_idx + slice_sz)
                                     {
                                         stats.potential_faces += faces.len() as u64;
                                         stats.culled_internal_faces += faces.len() as u64;
                                         continue;
                                     }
                                 }
-                                let self_cull = cull_info[pid];
                                 let same_fluid_above = if *has_water_overlay {
                                     let ab_pid = grid.get_block_id(wx, wy + 1, wz) as usize;
                                     (cull_info[ab_pid].flags & CULL_WATER_HOST) != 0
@@ -3914,28 +3867,31 @@ where
                                 };
                                 let bid = if !*needs_biome {
                                     0
-                                } else if let Some(blends) = features.blends.get(&pid) {
-                                    blend_at(grid, &colors, gx, gy, gz)
-                                        .and_then(|c| blends.binary_search(&c).ok())
-                                        .map(|i| colors.len() + i)
-                                        .unwrap_or_else(|| grid.get_biome_id(gx, gy, gz))
                                 } else {
-                                    grid.get_biome_id(gx, gy, gz)
+                                    let blends = blends_by_pid[pid];
+                                    if !blends.is_empty() {
+                                        blend_at(grid, &colors, gx, gy, gz)
+                                            .and_then(|c| blends.binary_search(&c).ok())
+                                            .map(|i| colors.len() + i)
+                                            .unwrap_or_else(|| grid.get_biome_id(gx, gy, gz))
+                                    } else {
+                                        grid.get_biome_id(gx, gy, gz)
+                                    }
                                 };
 
                                 // Use the world strides even at chunk boundaries. A linear
                                 // offset alone would wrap a row onto the next one.
-                                let neighbor = |dir| {
+                                let neighbor = |dir| -> (Option<usize>, PaletteCullInfo) {
                                     let idx = match dir {
                                         FaceDir::West if gx > 0 => v_idx - 1,
                                         FaceDir::East if gx + 1 < sx => v_idx + 1,
                                         FaceDir::North if gz > 0 => v_idx - sx,
                                         FaceDir::South if gz + 1 < sz => v_idx + sx,
-                                        FaceDir::Down if gy > 0 => v_idx - sx * sz,
-                                        FaceDir::Up if gy + 1 < sy => v_idx + sx * sz,
-                                        _ => return cull_info[grid.air_id as usize],
+                                        FaceDir::Down if gy > 0 => v_idx - slice_sz,
+                                        FaceDir::Up if gy + 1 < sy => v_idx + slice_sz,
+                                        _ => return (None, cull_info[grid.air_id as usize]),
                                     };
-                                    cull_info[grid.blocks[idx] as usize]
+                                    (Some(idx), cull_info[grid.blocks[idx] as usize])
                                 };
 
                                 for bf in faces {
@@ -3961,13 +3917,10 @@ where
                                     };
                                     let adjacent = bf.cull_dir.map(neighbor);
                                     let mut adj_cull_for_snow: Option<PaletteCullInfo> = None;
-                                    if let (Some(cull_dir), Some(nb_cull)) = (bf.cull_dir, adjacent) {
-                                        let (dx, dy, dz) = dir_offset(cull_dir);
-                                        let nx = wx + dx;
-                                        let ny = wy + dy;
-                                        let nz = wz + dz;
+                                    if let (Some(cull_dir), Some((n_idx_opt, nb_cull))) = (bf.cull_dir, adjacent) {
+                                        let (dx, _dy, dz) = dir_offset(cull_dir);
                                         let nb_covered_by_snapshot = has_snap_bits
-                                            && snapshot.is_some_and(|s| s.is_covered_block(nx, ny, nz));
+                                            && n_idx_opt.is_some_and(|ni| ((snap_bits[ni >> 6] >> (ni & 63)) & 1) != 0);
                                         let is_chunk_boundary = (gx as i32 + dx) < x0 as i32
                                             || (gx as i32 + dx) >= x1 as i32
                                             || (gz as i32 + dz) < z0 as i32
@@ -4003,7 +3956,7 @@ where
                                             continue;
                                         }
                                         if has_reachable_bits && !nb_covered_by_snapshot {
-                                            if let Some(n_idx) = grid.index(nx, ny, nz) {
+                                            if let Some(n_idx) = n_idx_opt {
                                                 if !palette_occluder[grid.blocks[n_idx] as usize]
                                                     && ((reachable_bits[n_idx >> 6] >> (n_idx & 63)) & 1) == 0
                                                 {
@@ -4017,18 +3970,18 @@ where
                                     }
                                     if mesh_opts.cull_hidden_faces {
                                         if let Some(rect) = bf.contact {
-                                            let (dx, dy, dz) = dir_offset(bf.world_dir);
+                                            let (n_idx_opt, nb) = adjacent
+                                                .filter(|_| bf.cull_dir == Some(bf.world_dir))
+                                                .unwrap_or_else(|| neighbor(bf.world_dir));
                                             let nb_covered_by_snapshot = has_snap_bits
-                                                && snapshot.is_some_and(|s| s.is_covered_block(wx + dx, wy + dy, wz + dz));
-                                            if !nb_covered_by_snapshot {
-                                                let nb = adjacent.filter(|_| bf.cull_dir == Some(bf.world_dir))
-                                                    .unwrap_or_else(|| neighbor(bf.world_dir));
-                                                if contacts[nb.pid as usize].iter().any(|&(dir, cover)| {
+                                                && n_idx_opt.is_some_and(|ni| ((snap_bits[ni >> 6] >> (ni & 63)) & 1) != 0);
+                                            if !nb_covered_by_snapshot
+                                                && contacts[nb.pid as usize].iter().any(|&(dir, cover)| {
                                                     dir == bf.world_dir && cover.covers(rect)
-                                                }) {
-                                                    stats.culled_internal_faces += 1;
-                                                    continue;
-                                                }
+                                                })
+                                            {
+                                                stats.culled_internal_faces += 1;
+                                                continue;
                                             }
                                         }
                                     }
@@ -4068,6 +4021,9 @@ where
                                                         if !*has_water_overlay
                                                             && sc.iter().all(|&h| (h - (8.0 / 9.0)).abs() < 1e-4)
                                                         {
+                                                            if flat_water_mask.is_empty() {
+                                                                flat_water_mask.resize(cw * cd, false);
+                                                            }
                                                             flat_water_mask[(gz - z0) * cw + (gx - x0)] = true;
                                                             has_flat_water_in_layer = true;
                                                             continue;
@@ -4095,7 +4051,7 @@ where
                                             | FaceDir::East
                                             | FaceDir::West => {
                                                 let [dx, _, dz] = bf.world_dir.offset();
-                                                let nb_cull = adjacent
+                                                let (_, nb_cull) = adjacent
                                                     .filter(|_| bf.cull_dir == Some(bf.world_dir))
                                                     .unwrap_or_else(|| neighbor(bf.world_dir));
                                                 let same_pure = if *is_water { CULL_WATER } else { CULL_LAVA };
@@ -4227,9 +4183,6 @@ where
                                             }
                                         }
                                     }
-                                    if bf_biome.is_cutout {
-                                        has_cutout = true;
-                                    }
                                     let mut pts_src = [[0.0f32; 3]; 4];
                                     let wxf = wx as f64;
                                     let wyf = wy as f64;
@@ -4243,7 +4196,7 @@ where
                                         pts_src[i] = p_s;
                                     }
 
-                                    if shade[pid] && material == "terrain_opaque" && bf.cull_dir == Some(bf.world_dir) {
+                                    if shade[pid] && bf_biome.is_terrain_opaque && bf.cull_dir == Some(bf.world_dir) {
                                         let shadow = face_ao(bf.world_dir, |[dx,dy,dz]| {
                                             let (x,y,z) = (gx.wrapping_add_signed(dx as isize), gy.wrapping_add_signed(dy as isize), gz.wrapping_add_signed(dz as isize));
                                             x < sx && y < sy && z < sz && palette_occluder[grid.blocks[(y * sz + z) * sx + x] as usize]
@@ -4290,19 +4243,7 @@ where
                             }
                             BakedModel::Obj(tris) => {
                                 for ot in tris {
-                                    let uv_rect = atlas.get_or_default(&TexRequestKey {
-                                        tex_ref: ot.texture.clone(),
-                                        tint_rgb: None,
-                                    });
-                                    let mat = Cow::Borrowed(uv_rect.bucket.material_name());
-                                    if matches!(
-                                        uv_rect.bucket,
-                                        RenderBucket::TerrainCutout
-                                            | RenderBucket::TerrainCutoutCull
-                                            | RenderBucket::TerrainLeaves
-                                    ) {
-                                        has_cutout = true;
-                                    }
+                                    let mat = Cow::Borrowed(ot.material);
                                     let p0 = mc_point_to_source(
                                         [
                                             wx as f64 + ot.positions[0][0] as f64,
@@ -4336,18 +4277,10 @@ where
                                     let tri = MeshTri {
                                         material: mat,
                                         pos: [p0, p1, p2],
-                                        norm: [
-                                            mc_normal_to_source(ot.normals[0]),
-                                            mc_normal_to_source(ot.normals[1]),
-                                            mc_normal_to_source(ot.normals[2]),
-                                        ],
-                                        uv: [
-                                            uv_rect.map_uv(wrap_obj_uv(ot.uvs[0][0]), 1.0 - wrap_obj_uv(ot.uvs[0][1])),
-                                            uv_rect.map_uv(wrap_obj_uv(ot.uvs[1][0]), 1.0 - wrap_obj_uv(ot.uvs[1][1])),
-                                            uv_rect.map_uv(wrap_obj_uv(ot.uvs[2][0]), 1.0 - wrap_obj_uv(ot.uvs[2][1])),
-                                        ],
+                                        norm: ot.norm_src,
+                                        uv: ot.uv,
                                     };
-                                    if uv_rect.bucket == RenderBucket::TerrainTranslucent {
+                                    if ot.is_translucent {
                                         translucent_tris.push(tri);
                                     } else {
                                         solid_tris.push(tri);
@@ -4442,6 +4375,18 @@ where
             if solid_tris.is_empty() && foliage_tris.is_empty() && translucent_tris.is_empty() {
                 return None;
             }
+            let origin_source = compute_chunk_open_air_origin(
+                grid,
+                &palette_occluder,
+                x0,
+                x1,
+                y0,
+                y1,
+                z0,
+                z1,
+                origin_mc,
+                scale,
+            );
             if !bmin[0].is_finite() {
                 bmin = origin_source;
                 bmax = origin_source;
@@ -4462,7 +4407,6 @@ where
                 solid_tris,
                 foliage_tris,
                 translucent_tris,
-                has_cutout,
                 stats,
             };
             Some(emit_chunk(cm))
@@ -4710,7 +4654,6 @@ fn emit_sign_geometry(
     wy: i32,
     wz: i32,
     sign_atlas: &SignAtlas,
-    _atlas: &TextureAtlas,
     origin_mc: [f64; 3],
     scale: f64,
     solid_tris: &mut Vec<MeshTri>,

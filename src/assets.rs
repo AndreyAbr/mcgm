@@ -2,14 +2,14 @@ use crate::anvil::BlockState;
 use image::{ImageBuffer, Rgba, RgbaImage};
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use zip::ZipArchive;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FaceDir {
     Up,
     Down,
@@ -103,7 +103,7 @@ pub struct ModelElement {
     pub from: [f32; 3], // 0..16
     pub to: [f32; 3],   // 0..16
     pub rotation: Option<ModelRotation>,
-    pub faces: HashMap<FaceDir, ModelFace>,
+    pub faces: std::collections::BTreeMap<FaceDir, ModelFace>,
     pub rot_x: i32,
     pub rot_y: i32,
     pub rot_z: i32,
@@ -220,18 +220,30 @@ pub struct AssetIndex {
     bytes_cache: RwLock<HashMap<String, Arc<[u8]>>>,
     blockstate_cache: RwLock<HashMap<String, Option<Arc<BlockstateJson>>>>,
     model_cache: RwLock<HashMap<String, Option<Arc<ModelJson>>>>,
-    font_ascii: Option<RgbaImage>,
-    font_nonlatin: Option<RgbaImage>,
-    font_accented: Option<RgbaImage>,
+    font_ascii: OnceLock<Option<RgbaImage>>,
+    font_nonlatin: OnceLock<Option<RgbaImage>>,
+    font_accented: OnceLock<Option<RgbaImage>>,
 }
 
 impl AssetIndex {
+    #[cfg(test)]
     pub fn discover_and_load(
         vanilla_jar: Option<&Path>,
         world_dir: Option<&Path>,
         extra_mod_dirs: &[PathBuf],
         packs: &[PathBuf],
         explicit: bool,
+    ) -> Result<Self, String> {
+        Self::discover_with_hint(vanilla_jar, world_dir, extra_mod_dirs, packs, explicit, None)
+    }
+
+    pub fn discover_with_hint(
+        vanilla_jar: Option<&Path>,
+        world_dir: Option<&Path>,
+        extra_mod_dirs: &[PathBuf],
+        packs: &[PathBuf],
+        explicit: bool,
+        hint: Option<&Path>,
     ) -> Result<Self, String> {
         let mut archive_paths: Vec<PathBuf> = Vec::new();
         let world_ver = world_dir.and_then(crate::anvil::read_level_version);
@@ -240,33 +252,58 @@ impl AssetIndex {
         let target_tuple = world_ver_name.and_then(parse_mc_version_tuple);
 
         // Keep the configured client when it matches, otherwise prefer an exact local client.
-        let configured = vanilla_jar.filter(|p| is_valid_vanilla_jar(p));
-        let matches_world = |path: &Path| match (target_dv, read_jar_world_version(path)) {
-            (Some(world), Some(client)) => world == client,
-            _ => target_tuple.is_some_and(|v| parse_mc_version_tuple(&path.to_string_lossy()) == Some(v)),
+        let configured = vanilla_jar.and_then(|p| probe_vanilla_jar(p).map(|dv| (p, dv)));
+        let matches_world = |path: &Path, jar_dv: Option<i32>| {
+            match (target_dv, jar_dv) {
+                (Some(world), Some(client)) => world == client,
+                _ => target_tuple.is_some_and(|v| parse_mc_version_tuple(&path.to_string_lossy()) == Some(v)),
+            }
         };
+        let mut selected_status: Option<&'static str> = None;
         let selected = match configured {
-            Some(path) if (target_dv.is_none() && target_tuple.is_none()) || matches_world(path) => {
-                Some(path.to_path_buf())
-            }
-            Some(path) => {
-                let mut candidates = vec![(path.to_string_lossy().into_owned(), path.to_path_buf())];
-                if let Some(local) = find_vanilla_jar_for_world_with_dir(world_ver.as_ref(), world_dir) {
-                    candidates.push((local.to_string_lossy().into_owned(), local));
+            Some((path, dv)) => {
+                let is_unknown = target_dv.is_none() && target_tuple.is_none();
+                if is_unknown || matches_world(path, dv) {
+                    selected_status = Some(if is_unknown { "unknown world version" } else { "exact match" });
+                    Some(path.to_path_buf())
+                } else {
+                    let mut candidates = vec![(path.to_string_lossy().into_owned(), path.to_path_buf())];
+                    if let Some((local, _)) = find_vanilla_jar_for_world_with_dir_detailed(world_ver.as_ref(), world_dir, hint) {
+                        candidates.push((local.to_string_lossy().into_owned(), local));
+                    }
+                    select_best_vanilla_jar_detailed(candidates, world_ver.as_ref()).map(|(p, exact)| {
+                        selected_status = Some(if exact {
+                            "exact match"
+                        } else {
+                            "WARNING: fallback, textures may differ"
+                        });
+                        p
+                    })
                 }
-                select_best_vanilla_jar(candidates, world_ver.as_ref())
             }
-            None => find_vanilla_jar_for_world_with_dir(world_ver.as_ref(), world_dir)
+            None => find_vanilla_jar_for_world_with_dir_detailed(world_ver.as_ref(), world_dir, hint)
+                .map(|(p, exact)| {
+                    selected_status = Some(if target_dv.is_none() && target_tuple.is_none() {
+                        "unknown world version"
+                    } else if exact {
+                        "exact match"
+                    } else {
+                        "WARNING: fallback, textures may differ"
+                    });
+                    p
+                })
                 .or_else(|| vanilla_jar.filter(|p| p.is_file()).map(Path::to_path_buf)),
         };
         if let Some(path) = selected {
-            let status = if target_dv.is_none() && target_tuple.is_none() {
-                "unknown world version"
-            } else if matches_world(&path) {
-                "exact match"
-            } else {
-                "WARNING: fallback, textures may differ"
-            };
+            let status = selected_status.unwrap_or_else(|| {
+                if target_dv.is_none() && target_tuple.is_none() {
+                    "unknown world version"
+                } else if matches_world(&path, probe_vanilla_jar(&path).flatten()) {
+                    "exact match"
+                } else {
+                    "WARNING: fallback, textures may differ"
+                }
+            });
             println!(
                 "[Assets] World {} (DataVersion={:?}); vanilla JAR ({status}): {}",
                 world_ver_name.unwrap_or("unknown"), target_dv, path.display()
@@ -326,17 +363,25 @@ impl AssetIndex {
             Dir(Vec<(String, PathBuf)>),
         }
 
-        let indexed: Vec<IndexedSource> = archive_paths
-            .par_iter()
-            .map(|path| {
-                if path.is_dir() {
-                    IndexedSource::Dir(index_relevant_dir_entries(path))
-                } else {
-                    let (arc_opt, list) = index_relevant_zip_entries(path);
-                    IndexedSource::Zip(arc_opt.map(Mutex::new), list)
-                }
-            })
-            .collect();
+        let index_threads = archive_paths.len().clamp(1, 4);
+        let index_one = |path: &PathBuf| {
+            if path.is_dir() {
+                IndexedSource::Dir(index_relevant_dir_entries(path))
+            } else {
+                let (arc_opt, list) = index_relevant_zip_entries(path);
+                IndexedSource::Zip(arc_opt.map(Mutex::new), list)
+            }
+        };
+        let indexed: Vec<IndexedSource> = if index_threads <= 1 {
+            archive_paths.iter().map(index_one).collect()
+        } else if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            .num_threads(index_threads)
+            .build()
+        {
+            pool.install(|| archive_paths.par_iter().map(index_one).collect())
+        } else {
+            archive_paths.iter().map(index_one).collect()
+        };
 
         let mut zip_sources = Vec::new();
         let mut entries = HashMap::new();
@@ -383,19 +428,16 @@ impl AssetIndex {
             }
         }
 
-        let mut index = Self {
+        let index = Self {
             zip_sources,
             entries,
             bytes_cache: RwLock::new(HashMap::new()),
             blockstate_cache: RwLock::new(HashMap::new()),
             model_cache: RwLock::new(HashMap::new()),
-            font_ascii: None,
-            font_nonlatin: None,
-            font_accented: None,
+            font_ascii: OnceLock::new(),
+            font_nonlatin: OnceLock::new(),
+            font_accented: OnceLock::new(),
         };
-        index.font_ascii = index.decode_png("assets/minecraft/textures/font/ascii.png");
-        index.font_nonlatin = index.decode_png("assets/minecraft/textures/font/nonlatin_european.png");
-        index.font_accented = index.decode_png("assets/minecraft/textures/font/accented.png");
         Ok(index)
     }
 
@@ -407,9 +449,9 @@ impl AssetIndex {
             bytes_cache: RwLock::new(HashMap::new()),
             blockstate_cache: RwLock::new(HashMap::new()),
             model_cache: RwLock::new(HashMap::new()),
-            font_ascii: None,
-            font_nonlatin: None,
-            font_accented: None,
+            font_ascii: OnceLock::new(),
+            font_nonlatin: OnceLock::new(),
+            font_accented: OnceLock::new(),
         }
     }
 
@@ -485,6 +527,44 @@ impl AssetIndex {
         Some(loaded)
     }
 
+    pub fn has_texture(&self, tex_ref: &str) -> bool {
+        if tex_ref.starts_with(crate::snapshot::SNAPSHOT_TEX_PREFIX) {
+            return self.has_asset(tex_ref);
+        }
+        let (ns, rel) = split_namespaced(tex_ref);
+        let rel_trimmed = rel.trim_start_matches('/');
+        let rel_no_tex = rel_trimmed.strip_prefix("textures/").unwrap_or(rel_trimmed);
+        let rel_clean = rel_no_tex.strip_suffix(".png").unwrap_or(rel_no_tex);
+        let direct = format!("assets/{}/textures/{}.png", ns, rel_clean);
+        if self.has_asset(&direct) {
+            return true;
+        }
+        if ns != "minecraft" && self.has_asset(&format!("assets/minecraft/textures/{}.png", rel_clean)) {
+            return true;
+        }
+        let base_name = rel_clean.rsplit('/').next().unwrap_or(rel_clean);
+        let sub_after_first = rel_clean.split_once('/').map(|(_, r)| r);
+        for folder in ["block", "blocks", "item", "items", "entity"] {
+            let p1 = format!("assets/{}/textures/{}/{}.png", ns, folder, base_name);
+            if self.has_asset(&p1) {
+                return true;
+            }
+            if ns != "minecraft" && self.has_asset(&format!("assets/minecraft/textures/{}/{}.png", folder, base_name)) {
+                return true;
+            }
+            if let Some(after) = sub_after_first {
+                let p2 = format!("assets/{}/textures/{}/{}.png", ns, folder, after);
+                if self.has_asset(&p2) {
+                    return true;
+                }
+                if ns != "minecraft" && self.has_asset(&format!("assets/minecraft/textures/{}/{}.png", folder, after)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn resolve_texture_bytes(&self, tex_ref: &str) -> Option<(String, Arc<[u8]>)> {
         if tex_ref.starts_with(crate::snapshot::SNAPSHOT_TEX_PREFIX) {
             return self.get_bytes(tex_ref).map(|b| (tex_ref.to_string(), b));
@@ -494,17 +574,29 @@ impl AssetIndex {
         let rel_no_tex = rel_trimmed.strip_prefix("textures/").unwrap_or(rel_trimmed);
         let rel_clean = rel_no_tex.strip_suffix(".png").unwrap_or(rel_no_tex);
 
+        // Fast path: >95% of texture lookups hit directly without scanning fallback folders.
+        let direct = format!("assets/{}/textures/{}.png", ns, rel_clean);
+        if let Some(bytes) = self.get_bytes(&direct) {
+            return Some((direct, bytes));
+        }
+        if ns != "minecraft" {
+            let mc_direct = format!("assets/minecraft/textures/{}.png", rel_clean);
+            if let Some(bytes) = self.get_bytes(&mc_direct) {
+                return Some((mc_direct, bytes));
+            }
+        }
+
         let base_name = rel_clean.rsplit('/').next().unwrap_or(rel_clean);
         let sub_after_first = rel_clean.split_once('/').map(|(_, r)| r);
-        let mut candidate_subs = vec![rel_clean.to_string()];
+        let mut candidate_subs = Vec::with_capacity(10);
         for folder in ["block", "blocks", "item", "items", "entity"] {
             let cand = format!("{}/{}", folder, base_name);
-            if !candidate_subs.contains(&cand) {
+            if cand != rel_clean && !candidate_subs.contains(&cand) {
                 candidate_subs.push(cand);
             }
             if let Some(after) = sub_after_first {
                 let cand2 = format!("{}/{}", folder, after);
-                if !candidate_subs.contains(&cand2) {
+                if cand2 != rel_clean && !candidate_subs.contains(&cand2) {
                     candidate_subs.push(cand2);
                 }
             }
@@ -538,6 +630,11 @@ impl AssetIndex {
 
     pub fn load_animated_texture_frames(&self, tex_ref: &str) -> Option<AnimatedStrip> {
         let (png_path, bytes) = self.resolve_texture_bytes(tex_ref)?;
+        if let Some((pw, ph)) = peek_png_dimensions(&bytes) {
+            if pw == 0 || ph <= pw || ph % pw != 0 {
+                return None;
+            }
+        }
         let img = image::load_from_memory(&bytes).ok()?;
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
@@ -707,9 +804,15 @@ impl AssetIndex {
         Option<&RgbaImage>,
     ) {
         (
-            self.font_ascii.as_ref(),
-            self.font_nonlatin.as_ref(),
-            self.font_accented.as_ref(),
+            self.font_ascii
+                .get_or_init(|| self.decode_png("assets/minecraft/textures/font/ascii.png"))
+                .as_ref(),
+            self.font_nonlatin
+                .get_or_init(|| self.decode_png("assets/minecraft/textures/font/nonlatin_european.png"))
+                .as_ref(),
+            self.font_accented
+                .get_or_init(|| self.decode_png("assets/minecraft/textures/font/accented.png"))
+                .as_ref(),
         )
     }
 
@@ -735,7 +838,7 @@ impl AssetIndex {
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(1.0_f32)
                 .clamp(1.0, 8.0);
-            let mut faces = HashMap::new();
+            let mut faces = std::collections::BTreeMap::new();
             let full_uv = Some([0.0, 0.0, 16.0, 16.0]);
             let side_uv = Some([0.0, 16.0 - layers * 2.0, 16.0, 16.0]);
             faces.insert(
@@ -1043,7 +1146,7 @@ impl AssetIndex {
     ) -> Vec<ModelElement> {
         let mut elements = Vec::with_capacity(raw_els.len());
         for re in raw_els {
-            let mut faces = HashMap::new();
+            let mut faces = std::collections::BTreeMap::new();
             for (dir_str, rf) in &re.faces {
                 let Some(fdir) = FaceDir::from_str(dir_str) else {
                     continue;
@@ -1535,7 +1638,7 @@ fn build_fluid_model(state: &BlockState) -> ResolvedBlockModel {
         (14.2 - (level as f32 * 1.7)).clamp(2.0, 14.5)
     };
     let tint = if is_water { Some(0) } else { None };
-    let mut faces = HashMap::new();
+    let mut faces = std::collections::BTreeMap::new();
     for dir in [
         FaceDir::Up,
         FaceDir::Down,
@@ -1633,13 +1736,27 @@ fn has_entity_tex(assets: &AssetIndex, rel_under_entity: &str) -> bool {
     ))
 }
 
+fn peek_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((w, h))
+}
+
 fn entity_tex_dimensions(assets: &AssetIndex, rel_under_entity: &str) -> Option<(u32, u32)> {
     let path = format!(
         "assets/minecraft/textures/entity/{}.png",
         rel_under_entity
     );
-    let img = assets.decode_png(&path)?;
-    Some(img.dimensions())
+    let bytes = assets.get_bytes(&path)?;
+    if let Some(dims) = peek_png_dimensions(&bytes) {
+        return Some(dims);
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    Some((img.width(), img.height()))
 }
 
 /// Returns logical UV sheet dimensions independent of HD resource-pack resolution scaling,
@@ -1678,7 +1795,7 @@ fn make_box_with_faces(
     rot_z: i32,
     rotation: Option<ModelRotation>,
 ) -> ModelElement {
-    let mut faces = HashMap::with_capacity(6);
+    let mut faces = std::collections::BTreeMap::new();
     for (dir, texture, uv, face_rot) in face_specs {
         faces.insert(
             dir,
@@ -2421,7 +2538,7 @@ fn fallback_model_for_special(state: &BlockState, assets: &AssetIndex) -> Resolv
 }
 
 fn single_box_model(from: [f32; 3], to: [f32; 3], tex: &str) -> ResolvedBlockModel {
-    let mut faces = HashMap::new();
+    let mut faces = std::collections::BTreeMap::new();
     for dir in [
         FaceDir::Up,
         FaceDir::Down,
@@ -2613,6 +2730,13 @@ fn index_relevant_zip_entries(path: &Path) -> IndexedZipEntries {
         if raw_name.ends_with('/') || raw_name.ends_with('\\') {
             continue;
         }
+        let rb = raw_name.as_bytes();
+        if rb.len() < 7
+            || (!rb[..7].eq_ignore_ascii_case(b"assets/")
+                && !rb[..7].eq_ignore_ascii_case(b"assets\\"))
+        {
+            continue;
+        }
         let name = raw_name.replace('\\', "/").to_lowercase();
         if is_relevant_asset_path(&name) {
             out.push((name, i));
@@ -2658,26 +2782,40 @@ fn index_relevant_dir_entries(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-pub fn is_valid_vanilla_jar(path: &Path) -> bool {
+fn probe_vanilla_jar(path: &Path) -> Option<Option<i32>> {
+    const MAX_VERSION_JSON_BYTES: usize = 1024 * 1024;
     if !path.is_file() {
-        return false;
+        return None;
     }
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
-    let Ok(mut archive) = ZipArchive::new(BufReader::new(file)) else {
-        return false;
-    };
-    if archive
-        .by_name("assets/minecraft/textures/block/stone.png")
-        .is_ok()
-    {
-        return true;
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).ok()?;
+    let has_stone = archive
+        .index_for_name("assets/minecraft/textures/block/stone.png")
+        .is_some()
+        || archive
+            .index_for_name("assets/minecraft/textures/blocks/stone.png")
+            .is_some();
+    if !has_stone {
+        return None;
     }
-    let has_legacy = archive
-        .by_name("assets/minecraft/textures/blocks/stone.png")
-        .is_ok();
-    has_legacy
+    let world_version = (|| -> Option<i32> {
+        let entry = archive.by_name("version.json").ok()?;
+        let mut buf = Vec::with_capacity((entry.size().min(64 * 1024)) as usize);
+        let mut limited = std::io::Read::take(entry, (MAX_VERSION_JSON_BYTES as u64) + 1);
+        std::io::Read::read_to_end(&mut limited, &mut buf).ok()?;
+        if buf.len() > MAX_VERSION_JSON_BYTES {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+        val.get("world_version")
+            .and_then(|v| v.as_i64())
+            .map(|v| v as i32)
+    })();
+    Some(world_version)
+}
+
+pub fn is_valid_vanilla_jar(path: &Path) -> bool {
+    probe_vanilla_jar(path).is_some()
 }
 
 pub fn parse_mc_version_tuple(s: &str) -> Option<(u32, u32, u32)> {
@@ -2723,6 +2861,7 @@ pub fn parse_mc_version_tuple(s: &str) -> Option<(u32, u32, u32)> {
     best
 }
 
+#[cfg(test)]
 pub fn read_jar_world_version(path: &Path) -> Option<i32> {
     const MAX_VERSION_JSON_BYTES: usize = 1024 * 1024;
     let file = File::open(path).ok()?;
@@ -2740,74 +2879,223 @@ pub fn read_jar_world_version(path: &Path) -> Option<i32> {
         .map(|v| v as i32)
 }
 
+fn jar_probe_thread_limit() -> usize {
+    std::env::var("MCGM_JAR_PROBE_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+        .unwrap_or(2)
+}
+
+#[cfg(test)]
 pub fn select_best_vanilla_jar(
     candidates: Vec<(String, PathBuf)>,
     world_ver: Option<&crate::anvil::WorldVersionInfo>,
 ) -> Option<PathBuf> {
+    select_best_vanilla_jar_detailed(candidates, world_ver).map(|(p, _)| p)
+}
+
+pub fn select_best_vanilla_jar_detailed(
+    candidates: Vec<(String, PathBuf)>,
+    world_ver: Option<&crate::anvil::WorldVersionInfo>,
+) -> Option<(PathBuf, bool)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if candidates.is_empty() {
+        return None;
+    }
+
     let target_dv = world_ver.and_then(|v| v.data_version);
     let target_ver = world_ver
         .and_then(|v| v.name.as_deref())
         .and_then(parse_mc_version_tuple);
+    let allow_early_exit = target_dv.is_some() || target_ver.is_some();
 
     type JarScoreKey = (u8, u8, i64, (u32, u32, u32));
-    // Pre-filter to valid vanilla JARs so we only read `version.json` on real JARs.
-    let mut scored: Vec<(JarScoreKey, String, PathBuf)> = candidates
-        .into_iter()
-        .filter(|(_, p)| is_valid_vanilla_jar(p))
-        .map(|(name, path)| {
-            let lower = name.to_lowercase();
-            let full_lower = path.to_string_lossy().to_lowercase();
-            let is_loader = ["fabric", "forge", "neoforge", "quilt", "optifine"]
-                .iter()
-                .any(|k| lower.contains(k) || full_lower.contains(k));
-            let non_loader_tier = if is_loader { 0 } else { 1 };
-            let ver = parse_mc_version_tuple(&name)
-                .or_else(|| parse_mc_version_tuple(&path.to_string_lossy()))
-                .unwrap_or((0, 0, 0));
+    struct PreRankedCandidate {
+        name: String,
+        path: PathBuf,
+        non_loader_tier: u8,
+        ver: (u32, u32, u32),
+        pre_rank: (u8, u8, i64, (u32, u32, u32)),
+    }
 
-            let key = if let Some(tdv) = target_dv {
-                if let Some(jdv) = read_jar_world_version(&path) {
-                    let (match_tier, tie_bias) = if jdv == tdv {
-                        (4u8, 0i64)
-                    } else if jdv > tdv {
-                        (3u8, -((jdv - tdv) as i64))
-                    } else {
-                        (1u8, jdv as i64)
-                    };
-                    (match_tier, non_loader_tier, tie_bias, ver)
-                } else {
-                    let ver_score = (ver.0 as i64 * 10000) + (ver.1 as i64 * 100) + ver.2 as i64;
-                    (2u8, non_loader_tier, ver_score, ver)
-                }
-            } else if let Some(target) = target_ver {
-                let (match_tier, tie_bias) = if ver == target {
-                    (4u8, 0i64)
-                } else if ver.0 == target.0 && ver.1 == target.1 && ver.2 >= target.2 {
-                    (3u8, -((ver.2 - target.2) as i64))
-                } else if ver > target {
-                    (2u8, -((ver.0 as i64 * 10000) + (ver.1 as i64 * 100) + ver.2 as i64))
-                } else if ver.0 == target.0 && ver.1 == target.1 {
-                    (1u8, ver.2 as i64)
-                } else {
-                    (0u8, (ver.0 as i64 * 10000) + (ver.1 as i64 * 100) + ver.2 as i64)
-                };
-                (match_tier, non_loader_tier, tie_bias, ver)
+    let mut seen: HashSet<String> = HashSet::with_capacity(candidates.len());
+    let mut ranked: Vec<PreRankedCandidate> = Vec::with_capacity(candidates.len());
+    for (name, path) in candidates {
+        let dedup_key = path.to_string_lossy().to_lowercase();
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+        let is_loader = is_loader_jar(&name, &path);
+        let non_loader_tier = if is_loader { 0u8 } else { 1u8 };
+        let ver = parse_mc_version_tuple(&name)
+            .or_else(|| parse_mc_version_tuple(&path.to_string_lossy()))
+            .unwrap_or((0, 0, 0));
+        let pre_rank = if let Some(target) = target_ver {
+            let (match_tier, tie_bias) = if ver == target {
+                (4u8, 0i64)
+            } else if ver.0 == target.0 && ver.1 == target.1 && ver.2 >= target.2 {
+                (3u8, -((ver.2 - target.2) as i64))
+            } else if ver > target {
+                (2u8, -((ver.0 as i64 * 10000) + (ver.1 as i64 * 100) + ver.2 as i64))
+            } else if ver.0 == target.0 && ver.1 == target.1 {
+                (1u8, ver.2 as i64)
             } else {
-                let ver_score = (ver.0 as i64 * 10000) + (ver.1 as i64 * 100) + ver.2 as i64;
-                (non_loader_tier, 0u8, ver_score, ver)
+                (0u8, (ver.0 as i64 * 10000) + (ver.1 as i64 * 100) + ver.2 as i64)
             };
-            (key, name, path)
-        })
-        .collect();
+            (match_tier, non_loader_tier, tie_bias, ver)
+        } else {
+            let ver_score = (ver.0 as i64 * 10000) + (ver.1 as i64 * 100) + ver.2 as i64;
+            (non_loader_tier, 0u8, ver_score, ver)
+        };
+        ranked.push(PreRankedCandidate {
+            name,
+            path,
+            non_loader_tier,
+            ver,
+            pre_rank,
+        });
+    }
+
+    // Sort highest likelihood first so exact matches terminate early without opening unrelated JARs.
+    ranked.sort_by(|a, b| b.pre_rank.cmp(&a.pre_rank).then_with(|| b.name.cmp(&a.name)));
+
+    let score_candidate = |cand: &PreRankedCandidate| -> Option<(JarScoreKey, String, PathBuf, bool)> {
+        let jar_dv = probe_vanilla_jar(&cand.path)?;
+        let (key, exact) = if let Some(tdv) = target_dv {
+            if let Some(jdv) = jar_dv {
+                let (match_tier, tie_bias, is_exact) = if jdv == tdv {
+                    (4u8, 0i64, true)
+                } else if jdv > tdv {
+                    (3u8, -((jdv - tdv) as i64), false)
+                } else {
+                    (1u8, jdv as i64, false)
+                };
+                ((match_tier, cand.non_loader_tier, tie_bias, cand.ver), is_exact)
+            } else {
+                let ver_score =
+                    (cand.ver.0 as i64 * 10000) + (cand.ver.1 as i64 * 100) + cand.ver.2 as i64;
+                let is_exact = target_ver.is_some_and(|t| t == cand.ver);
+                ((2u8, cand.non_loader_tier, ver_score, cand.ver), is_exact)
+            }
+        } else if let Some(target) = target_ver {
+            let (match_tier, tie_bias, is_exact) = if cand.ver == target {
+                (4u8, 0i64, true)
+            } else if cand.ver.0 == target.0 && cand.ver.1 == target.1 && cand.ver.2 >= target.2 {
+                (3u8, -((cand.ver.2 - target.2) as i64), false)
+            } else if cand.ver > target {
+                (
+                    2u8,
+                    -((cand.ver.0 as i64 * 10000) + (cand.ver.1 as i64 * 100) + cand.ver.2 as i64),
+                    false,
+                )
+            } else if cand.ver.0 == target.0 && cand.ver.1 == target.1 {
+                (1u8, cand.ver.2 as i64, false)
+            } else {
+                (
+                    0u8,
+                    (cand.ver.0 as i64 * 10000) + (cand.ver.1 as i64 * 100) + cand.ver.2 as i64,
+                    false,
+                )
+            };
+            ((match_tier, cand.non_loader_tier, tie_bias, cand.ver), is_exact)
+        } else {
+            let ver_score =
+                (cand.ver.0 as i64 * 10000) + (cand.ver.1 as i64 * 100) + cand.ver.2 as i64;
+            ((cand.non_loader_tier, 0u8, ver_score, cand.ver), false)
+        };
+        Some((key, cand.name.clone(), cand.path.clone(), exact))
+    };
+
+    let is_unbeatable = |key: JarScoreKey| allow_early_exit && key.0 == 4 && key.1 == 1;
+
+    let mut scored: Vec<(JarScoreKey, String, PathBuf, bool)> = Vec::new();
+    let mut split_idx = 0usize;
+
+    // Fast sequential path for exact version-name non-loader candidates (opens only 1 JAR on hit).
+    if target_ver.is_some() {
+        while split_idx < ranked.len()
+            && ranked[split_idx].pre_rank.0 == 4
+            && ranked[split_idx].non_loader_tier == 1
+        {
+            if let Some(item) = score_candidate(&ranked[split_idx]) {
+                if is_unbeatable(item.0) {
+                    return Some((item.2, item.3));
+                }
+                scored.push(item);
+            }
+            split_idx += 1;
+        }
+    }
+
+    let remaining = &ranked[split_idx..];
+    if !remaining.is_empty() {
+        let probe_threads = jar_probe_thread_limit().min(remaining.len()).max(1);
+        if probe_threads == 1 {
+            for cand in remaining {
+                if let Some(item) = score_candidate(cand) {
+                    if is_unbeatable(item.0) {
+                        return Some((item.2, item.3));
+                    }
+                    scored.push(item);
+                }
+            }
+        } else if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            .num_threads(probe_threads)
+            .build()
+        {
+            let found_exact = AtomicBool::new(false);
+            let batch_size = probe_threads * 2;
+            for batch in remaining.chunks(batch_size) {
+                let mut batch_scored: Vec<(JarScoreKey, String, PathBuf, bool)> = pool.install(|| {
+                    batch
+                        .par_iter()
+                        .filter_map(|cand| {
+                            if found_exact.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let item = score_candidate(cand)?;
+                            if is_unbeatable(item.0) {
+                                found_exact.store(true, Ordering::Relaxed);
+                            }
+                            Some(item)
+                        })
+                        .collect()
+                });
+                scored.append(&mut batch_scored);
+                if found_exact.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        } else {
+            for cand in remaining {
+                if let Some(item) = score_candidate(cand) {
+                    if is_unbeatable(item.0) {
+                        return Some((item.2, item.3));
+                    }
+                    scored.push(item);
+                }
+            }
+        }
+    }
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    scored.into_iter().map(|(_, _, p)| p).next()
+    scored.into_iter().map(|(_, _, p, exact)| (p, exact)).next()
 }
 
 pub fn find_vanilla_jar_for_world_with_dir(
     world_ver: Option<&crate::anvil::WorldVersionInfo>,
     world_dir: Option<&Path>,
 ) -> Option<PathBuf> {
+    find_vanilla_jar_for_world_with_dir_detailed(world_ver, world_dir, None).map(|(p, _)| p)
+}
+
+fn find_vanilla_jar_for_world_with_dir_detailed(
+    world_ver: Option<&crate::anvil::WorldVersionInfo>,
+    world_dir: Option<&Path>,
+    hint: Option<&Path>,
+) -> Option<(PathBuf, bool)> {
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
 
     let mut version_roots: Vec<PathBuf> = Vec::new();
@@ -2853,6 +3141,17 @@ pub fn find_vanilla_jar_for_world_with_dir(
         );
     }
 
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut push_candidate = |name: String, path: PathBuf| {
+        let key = std::fs::canonicalize(&path)
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_lowercase();
+        if seen_paths.insert(key) {
+            candidates.push((name, path));
+        }
+    };
+
     for vroot in version_roots {
         if !vroot.is_dir() {
             continue;
@@ -2864,11 +3163,11 @@ pub fn find_vanilla_jar_for_world_with_dir(
                     if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
                         let jar = dir.join(format!("{}.jar", name));
                         if jar.is_file() {
-                            candidates.push((name.to_string(), jar));
+                            push_candidate(name.to_string(), jar);
                         } else {
                             let client_jar = dir.join("client.jar");
                             if client_jar.is_file() {
-                                candidates.push((name.to_string(), client_jar));
+                                push_candidate(name.to_string(), client_jar);
                             }
                         }
                     }
@@ -2899,7 +3198,7 @@ pub fn find_vanilla_jar_for_world_with_dir(
                                     .map(|s| s.eq_ignore_ascii_case("jar"))
                                     .unwrap_or(false)
                             {
-                                candidates.push((ver_name.clone(), p));
+                                push_candidate(ver_name.clone(), p);
                             }
                         }
                     }
@@ -2908,7 +3207,42 @@ pub fn find_vanilla_jar_for_world_with_dir(
         }
     }
 
-    select_best_vanilla_jar(candidates, world_ver)
+    select_with_version_hint(candidates, world_ver, hint)
+}
+
+pub(crate) fn select_with_version_hint(
+    candidates: Vec<(String, PathBuf)>,
+    world: Option<&crate::anvil::WorldVersionInfo>,
+    hint: Option<&Path>,
+) -> Option<(PathBuf, bool)> {
+    let Some((file, dv)) = hint.zip(world.filter(|w| w.name.is_none()).and_then(|w| w.data_version)) else {
+        return select_best_vanilla_jar_detailed(candidates, world);
+    };
+    // Only re-order known candidates. A stale hint must never inject a path or
+    // bypass checking version.json and the vanilla texture in the current JAR.
+    let prefix = format!("{dv}\n");
+    if let Ok(saved) = std::fs::read_to_string(file) {
+        if let Some((_, path)) = candidates.iter().find(|(name, p)| {
+            saved.strip_prefix(&prefix).is_some_and(|s| p == Path::new(s)) && !is_loader_jar(name, p)
+        }) {
+            if probe_vanilla_jar(path) == Some(Some(dv)) {
+                return Some((path.clone(), true));
+            }
+        }
+    }
+    let result = select_best_vanilla_jar_detailed(candidates, world)?;
+    if result.1 {
+        let _ = crate::atlas::atomic_write_bytes(file, format!("{prefix}{}", result.0.display()).as_bytes());
+    }
+    Some(result)
+}
+
+fn is_loader_jar(name: &str, path: &Path) -> bool {
+    let lower = name.to_lowercase();
+    let full_lower = path.to_string_lossy().to_lowercase();
+    ["fabric", "forge", "neoforge", "quilt", "optifine"]
+        .iter()
+        .any(|k| lower.contains(k) || full_lower.contains(k))
 }
 
 pub fn build_missing_texture_image() -> RgbaImage {

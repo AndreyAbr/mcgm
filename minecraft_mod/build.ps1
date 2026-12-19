@@ -337,7 +337,7 @@ try {
 }
 
 Write-Host "Remapping from named to intermediary namespace using tiny-remapper..."
-$finalJar = Join-Path $libsDir "mcgm-bridge-1.0.0.jar"
+$finalJar = Join-Path $libsDir "mcgm-bridge-1.1.0.jar"
 if (Test-Path $finalJar) {
     Remove-Item -Force $finalJar
 }
@@ -359,8 +359,8 @@ if (Test-Path $dotMinecraftDir) {
     if (-not (Test-Path $modsDir)) {
         New-Item -ItemType Directory -Path $modsDir -Force | Out-Null
     }
-    Write-Host "Installing to $modsDir\mcgm-bridge-1.0.0.jar..."
-    Copy-Item -Path $finalJar -Destination (Join-Path $modsDir "mcgm-bridge-1.0.0.jar") -Force
+    Write-Host "Installing to $modsDir\mcgm-bridge-1.1.0.jar..."
+    Copy-Item -Path $finalJar -Destination (Join-Path $modsDir "mcgm-bridge-1.1.0.jar") -Force
 } else {
     Write-Host "Skipping default .minecraft\mods install ($dotMinecraftDir not found)."
 }

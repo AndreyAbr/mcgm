@@ -62,10 +62,15 @@ pub struct BlockState {
 
 impl BlockState {
     pub fn new(name: String, props: BTreeMap<String, String>) -> Self {
-        let norm_name = if name.contains(':') {
+        let lower_name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
             name.to_lowercase()
         } else {
-            format!("minecraft:{}", name.to_lowercase())
+            name
+        };
+        let norm_name = if lower_name.contains(':') {
+            lower_name
+        } else {
+            format!("minecraft:{}", lower_name)
         };
         let is_air = matches!(
             norm_name.as_str(),
@@ -228,14 +233,14 @@ impl VoxelGrid {
         let wx = self.coords.min_x + gx as i32;
         let wy = self.coords.min_y + gy as i32;
         let wz = self.coords.min_z + gz as i32;
-        let min_bx = self.coords.min_x.div_euclid(4);
-        let min_by = self.coords.min_y.div_euclid(4);
-        let min_bz = self.coords.min_z.div_euclid(4);
-        let bsx = (self.coords.max_x.div_euclid(4) - min_bx + 1) as usize;
-        let bsz = (self.coords.max_z.div_euclid(4) - min_bz + 1) as usize;
-        let bx = (wx.div_euclid(4) - min_bx) as usize;
-        let by = (wy.div_euclid(4) - min_by) as usize;
-        let bz = (wz.div_euclid(4) - min_bz) as usize;
+        let min_bx = self.coords.min_x >> 2;
+        let min_by = self.coords.min_y >> 2;
+        let min_bz = self.coords.min_z >> 2;
+        let bsx = ((self.coords.max_x >> 2) - min_bx + 1) as usize;
+        let bsz = ((self.coords.max_z >> 2) - min_bz + 1) as usize;
+        let bx = ((wx >> 2) - min_bx) as usize;
+        let by = ((wy >> 2) - min_by) as usize;
+        let bz = ((wz >> 2) - min_bz) as usize;
         self.biomes[(by * bsz + bz) * bsx + bx] as usize
     }
 
@@ -377,10 +382,20 @@ struct CompactChunk {
     signs: Vec<SignData>,
 }
 
+enum SectionBlocks {
+    Uniform(u16),
+    Dense(Vec<u16>),
+}
+
+enum SectionBiomes {
+    Uniform(u8),
+    Dense(Vec<u8>),
+}
+
 struct CompactSection {
     sec_y: i32,
-    block_indices: Vec<u16>, // 4096 entries mapping to CompactChunk::local_palette
-    biome_indices: Vec<u8>,  // 64 entries mapping to CompactChunk::local_biome_palette (4x4x4)
+    block_indices: SectionBlocks, // 4096 entries mapping to CompactChunk::local_palette
+    biome_indices: SectionBiomes, // 64 entries mapping to CompactChunk::local_biome_palette (4x4x4)
 }
 
 fn value_to_prop_string(val: &Value) -> String {
@@ -405,8 +420,35 @@ fn value_to_prop_string(val: &Value) -> String {
 }
 
 fn populate_default_block_props(name: &str, props: &mut BTreeMap<String, String>) {
-    let lower = name.trim().to_ascii_lowercase();
-    let short = lower.split(':').next_back().unwrap_or(lower.as_str());
+    let trimmed = name.trim();
+    let lower_cow: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let short = lower_cow.split(':').next_back().unwrap_or(lower_cow.as_ref());
+    if matches!(
+        short,
+        "air"
+            | "cave_air"
+            | "void_air"
+            | "stone"
+            | "deepslate"
+            | "granite"
+            | "diorite"
+            | "andesite"
+            | "dirt"
+            | "coarse_dirt"
+            | "bedrock"
+            | "sand"
+            | "gravel"
+            | "cobblestone"
+            | "netherrack"
+            | "end_stone"
+            | "obsidian"
+    ) {
+        return;
+    }
 
     let mut set = |k: &str, v: &str| {
         props.entry(k.to_string()).or_insert_with(|| v.to_string());
@@ -1584,7 +1626,11 @@ fn extract_legacy_section_biomes(
     out
 }
 
-fn parse_chunk_bytes(raw_nbt: &[u8], coords: WorldCoords) -> Option<CompactChunk> {
+fn parse_chunk_bytes_opts(
+    raw_nbt: &[u8],
+    coords: WorldCoords,
+    decode_biomes: bool,
+) -> Option<CompactChunk> {
     let chunk: ChunkNbt = fastnbt::from_bytes(raw_nbt).ok()?;
     let mut local_palette: Vec<BlockState> = Vec::new();
     let mut local_map: HashMap<String, u16> = HashMap::new();
@@ -1641,14 +1687,20 @@ fn parse_chunk_bytes(raw_nbt: &[u8], coords: WorldCoords) -> Option<CompactChunk
                 .collect();
 
             let block_indices = if let Some(data) = &bs.data {
-                decode_packed_and_remap_u16(data, &sec_remap, 4096, 4, spanning)
+                if sec_remap.len() <= 1 || data.is_empty() {
+                    SectionBlocks::Uniform(sec_remap.first().copied().unwrap_or(0))
+                } else {
+                    SectionBlocks::Dense(decode_packed_and_remap_u16(data, &sec_remap, 4096, 4, spanning))
+                }
             } else {
-                vec![sec_remap[0]; 4096]
+                SectionBlocks::Uniform(sec_remap[0])
             };
 
-            let biome_indices = if let Some(bi) = &sec.biomes {
+            let biome_indices = if !decode_biomes {
+                SectionBiomes::Uniform(0)
+            } else if let Some(bi) = &sec.biomes {
                 if bi.palette.is_empty() {
-                    vec![0u8; 64]
+                    SectionBiomes::Uniform(0)
                 } else {
                     let b_remap: Vec<u8> = bi
                         .palette
@@ -1656,18 +1708,18 @@ fn parse_chunk_bytes(raw_nbt: &[u8], coords: WorldCoords) -> Option<CompactChunk
                         .map(|b| intern_biome(biome_value_to_name(b)))
                         .collect();
                     if let Some(bdata) = &bi.data {
-                        let bits_needed = if b_remap.len() <= 1 {
-                            1
+                        if b_remap.len() <= 1 || bdata.is_empty() {
+                            SectionBiomes::Uniform(b_remap.first().copied().unwrap_or(0))
                         } else {
-                            (usize::BITS - (b_remap.len() - 1).leading_zeros()) as usize
-                        };
-                        decode_packed_and_remap_u8(bdata, &b_remap, 64, bits_needed.max(1))
+                            let bits_needed = (usize::BITS - (b_remap.len() - 1).leading_zeros()) as usize;
+                            SectionBiomes::Dense(decode_packed_and_remap_u8(bdata, &b_remap, 64, bits_needed.max(1)))
+                        }
                     } else {
-                        vec![b_remap[0]; 64]
+                        SectionBiomes::Uniform(b_remap[0])
                     }
                 }
             } else {
-                vec![0u8; 64]
+                SectionBiomes::Uniform(0)
             };
 
             sections.push(CompactSection {
@@ -1694,20 +1746,31 @@ fn parse_chunk_bytes(raw_nbt: &[u8], coords: WorldCoords) -> Option<CompactChunk
                     .map(|p| intern_local(palette_entry_to_block_state(p)))
                     .collect();
                 let block_indices = if let Some(data) = &sec.block_states {
-                    let use_span = if spanning {
-                        let bits = (usize::BITS - (sec_remap.len().max(2) - 1).leading_zeros())
-                            .max(4) as usize;
-                        let non_span_len = 4096usize.div_ceil(64 / bits);
-                        data.len() != non_span_len
+                    if sec_remap.len() <= 1 || data.is_empty() {
+                        SectionBlocks::Uniform(sec_remap.first().copied().unwrap_or(0))
                     } else {
-                        false
-                    };
-                    decode_packed_and_remap_u16(data, &sec_remap, 4096, 4, use_span)
+                        let use_span = if spanning {
+                            let bits = (usize::BITS - (sec_remap.len().max(2) - 1).leading_zeros())
+                                .max(4) as usize;
+                            let non_span_len = 4096usize.div_ceil(64 / bits);
+                            data.len() != non_span_len
+                        } else {
+                            false
+                        };
+                        SectionBlocks::Dense(decode_packed_and_remap_u16(data, &sec_remap, 4096, 4, use_span))
+                    }
                 } else {
-                    vec![sec_remap[0]; 4096]
+                    SectionBlocks::Uniform(sec_remap[0])
                 };
-                let biome_indices =
-                    extract_legacy_section_biomes(lvl.biomes.as_ref(), sec_y, &mut intern_biome);
+                let biome_indices = if decode_biomes {
+                    SectionBiomes::Dense(extract_legacy_section_biomes(
+                        lvl.biomes.as_ref(),
+                        sec_y,
+                        &mut intern_biome,
+                    ))
+                } else {
+                    SectionBiomes::Uniform(0)
+                };
                 sections.push(CompactSection {
                     sec_y,
                     block_indices,
@@ -1745,8 +1808,8 @@ fn parse_chunk_bytes(raw_nbt: &[u8], coords: WorldCoords) -> Option<CompactChunk
                     extract_legacy_section_biomes(lvl.biomes.as_ref(), sec_y, &mut intern_biome);
                 sections.push(CompactSection {
                     sec_y,
-                    block_indices,
-                    biome_indices,
+                    block_indices: SectionBlocks::Dense(block_indices),
+                    biome_indices: SectionBiomes::Dense(biome_indices),
                 });
             }
         }
@@ -1767,24 +1830,33 @@ fn parse_chunk_bytes(raw_nbt: &[u8], coords: WorldCoords) -> Option<CompactChunk
 
 const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
-fn read_bounded<R: Read>(reader: R, max_bytes: usize, hint_cap: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(hint_cap.min(4 * 1024 * 1024));
-    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
-    limited.read_to_end(&mut out).ok()?;
-    if out.len() > max_bytes {
-        return None;
+fn read_bounded_into<R: Read>(
+    reader: R,
+    max_bytes: usize,
+    hint_cap: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
+    let cap = hint_cap.min(4 * 1024 * 1024);
+    if out.capacity() < cap {
+        out.reserve(cap - out.capacity());
     }
-    Some(out)
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    if limited.read_to_end(out).is_err() || out.len() > max_bytes {
+        out.clear();
+        return false;
+    }
+    true
 }
 
 /// Decompresses Minecraft 1.20.5+ `LZ4BlockInputStream` payloads (`comp_type == 4`).
-pub fn decompress_lz4_java_blocks(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+pub fn decompress_lz4_java_blocks_into(input: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
     let mut pos = 0usize;
 
     while pos < input.len() {
         if pos + 21 > input.len() || &input[pos..pos + 8] != b"LZ4Block" {
-            return None;
+            return false;
         }
         let token = input[pos + 8];
         let method = token & 0xF0;
@@ -1805,16 +1877,23 @@ pub fn decompress_lz4_java_blocks(input: &[u8]) -> Option<Vec<u8>> {
         if comp_len == 0 && decomp_len == 0 {
             break;
         }
-        let end = pos.checked_add(comp_len)?;
-        if end > input.len() || out.len().checked_add(decomp_len)? > MAX_DECOMPRESSED_BYTES {
-            return None;
+        let Some(end) = pos.checked_add(comp_len) else {
+            return false;
+        };
+        if end > input.len()
+            || out
+                .len()
+                .checked_add(decomp_len)
+                .is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
+        {
+            return false;
         }
         let block = &input[pos..end];
         pos = end;
 
         if method == 0x10 {
             if comp_len != decomp_len {
-                return None;
+                return false;
             }
             out.extend_from_slice(block);
         } else if method == 0x20 {
@@ -1828,7 +1907,9 @@ pub fn decompress_lz4_java_blocks(input: &[u8]) -> Option<Vec<u8>> {
                 let mut lit_len = (seq_tok >> 4) as usize;
                 if lit_len == 15 {
                     loop {
-                        let extra = *block.get(bpos)?;
+                        let Some(&extra) = block.get(bpos) else {
+                            return false;
+                        };
                         bpos += 1;
                         lit_len += extra as usize;
                         if extra != 255 {
@@ -1836,9 +1917,11 @@ pub fn decompress_lz4_java_blocks(input: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                let lit_end = bpos.checked_add(lit_len)?;
+                let Some(lit_end) = bpos.checked_add(lit_len) else {
+                    return false;
+                };
                 if lit_end > block.len() {
-                    return None;
+                    return false;
                 }
                 out.extend_from_slice(&block[bpos..lit_end]);
                 bpos = lit_end;
@@ -1847,18 +1930,24 @@ pub fn decompress_lz4_java_blocks(input: &[u8]) -> Option<Vec<u8>> {
                     break;
                 }
 
-                let off_lo = *block.get(bpos)? as usize;
-                let off_hi = *block.get(bpos + 1)? as usize;
+                let Some(&off_lo) = block.get(bpos) else {
+                    return false;
+                };
+                let Some(&off_hi) = block.get(bpos + 1) else {
+                    return false;
+                };
                 bpos += 2;
-                let offset = off_lo | (off_hi << 8);
+                let offset = (off_lo as usize) | ((off_hi as usize) << 8);
                 if offset == 0 || offset > out.len() - start_out {
-                    return None;
+                    return false;
                 }
 
                 let mut match_len = ((seq_tok & 0x0F) as usize) + 4;
                 if (seq_tok & 0x0F) == 15 {
                     loop {
-                        let extra = *block.get(bpos)?;
+                        let Some(&extra) = block.get(bpos) else {
+                            return false;
+                        };
                         bpos += 1;
                         match_len += extra as usize;
                         if extra != 255 {
@@ -1867,40 +1956,69 @@ pub fn decompress_lz4_java_blocks(input: &[u8]) -> Option<Vec<u8>> {
                     }
                 }
                 if out.len() - start_out + match_len > decomp_len {
-                    return None;
+                    return false;
                 }
-                for _ in 0..match_len {
-                    let b = out[out.len() - offset];
-                    out.push(b);
+                if offset >= match_len {
+                    let src_start = out.len() - offset;
+                    out.extend_from_within(src_start..src_start + match_len);
+                } else {
+                    for _ in 0..match_len {
+                        let b = out[out.len() - offset];
+                        out.push(b);
+                    }
                 }
             }
             if out.len() - start_out != decomp_len {
-                return None;
+                return false;
             }
         } else {
-            return None;
+            return false;
         }
     }
 
-    Some(out)
+    true
 }
 
-pub(crate) fn decompress_chunk_payload(comp_type: u8, comp_slice: &[u8]) -> Option<Vec<u8>> {
+#[cfg(test)]
+pub fn decompress_lz4_java_blocks(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    decompress_lz4_java_blocks_into(input, &mut out).then_some(out)
+}
+
+pub(crate) fn decompress_chunk_payload_into(
+    comp_type: u8,
+    comp_slice: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
     match comp_type {
-        1 => read_bounded(
+        1 => read_bounded_into(
             GzDecoder::new(comp_slice),
             MAX_DECOMPRESSED_BYTES,
             comp_slice.len().saturating_mul(4),
+            out,
         ),
-        2 => read_bounded(
+        2 => read_bounded_into(
             ZlibDecoder::new(comp_slice),
             MAX_DECOMPRESSED_BYTES,
             comp_slice.len().saturating_mul(4),
+            out,
         ),
-        3 => (comp_slice.len() <= MAX_DECOMPRESSED_BYTES).then(|| comp_slice.to_vec()),
-        4 => decompress_lz4_java_blocks(comp_slice),
-        _ => None,
+        3 => {
+            if comp_slice.len() > MAX_DECOMPRESSED_BYTES {
+                return false;
+            }
+            out.clear();
+            out.extend_from_slice(comp_slice);
+            true
+        }
+        4 => decompress_lz4_java_blocks_into(comp_slice, out),
+        _ => false,
     }
+}
+
+pub(crate) fn decompress_chunk_payload(comp_type: u8, comp_slice: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    decompress_chunk_payload_into(comp_type, comp_slice, &mut out).then_some(out)
 }
 
 // Clip in i64 so extreme world coordinates do not overflow at chunk edges.
@@ -1914,6 +2032,16 @@ fn local_range(start: i32, end: i32, section: i32) -> std::ops::Range<usize> {
 fn visit_region_chunks(
     mca_path: &Path,
     coords: WorldCoords,
+    warnings: &mut Vec<String>,
+    visit: impl FnMut(CompactChunk) -> bool,
+) {
+    visit_region_chunks_opts(mca_path, coords, true, warnings, visit);
+}
+
+fn visit_region_chunks_opts(
+    mca_path: &Path,
+    coords: WorldCoords,
+    decode_biomes: bool,
     warnings: &mut Vec<String>,
     mut visit: impl FnMut(CompactChunk) -> bool,
 ) {
@@ -2023,25 +2151,37 @@ fn visit_region_chunks(
             }
         }
         let region_dir = mca_path.parent();
-        let decode = |(buf, gcx, gcz): (Vec<u8>, i32, i32)| {
-            let comp_type = buf[0];
-            let decompressed = if (comp_type & 0x80) != 0 {
-                let mcc_path = region_dir?.join(format!("c.{}.{}.mcc", gcx, gcz));
-                let ext_bytes = std::fs::read(&mcc_path).ok()?;
-                decompress_chunk_payload(comp_type & 0x7F, &ext_bytes)?
-            } else {
-                decompress_chunk_payload(comp_type, &buf[1..])?
-            };
-            let mut cc = parse_chunk_bytes(&decompressed, coords)?;
-            // Trust region slot coordinates if NBT xPos/zPos were omitted
-            if cc.chunk_x == 0 && cc.chunk_z == 0 && (gcx != 0 || gcz != 0) {
-                cc.chunk_x = gcx;
-                cc.chunk_z = gcz;
-            }
-            Some(cc)
-        };
-        let results: Vec<_> = raw_payloads.into_par_iter()
-            .map(|item| (item.1, item.2, decode(item))).collect();
+        let results: Vec<_> = raw_payloads
+            .into_par_iter()
+            .map_init(
+                || Vec::with_capacity(64 * 1024),
+                |debuf, (buf, gcx, gcz)| {
+                    let comp_type = buf[0];
+                    let ok = if (comp_type & 0x80) != 0 {
+                        region_dir
+                            .and_then(|rd| std::fs::read(rd.join(format!("c.{}.{}.mcc", gcx, gcz))).ok())
+                            .is_some_and(|ext_bytes| {
+                                decompress_chunk_payload_into(comp_type & 0x7F, &ext_bytes, debuf)
+                            })
+                    } else {
+                        decompress_chunk_payload_into(comp_type, &buf[1..], debuf)
+                    };
+                    let cc = if ok {
+                        parse_chunk_bytes_opts(debuf, coords, decode_biomes).map(|mut cc| {
+                            // Trust region slot coordinates if NBT xPos/zPos were omitted
+                            if cc.chunk_x == 0 && cc.chunk_z == 0 && (gcx != 0 || gcz != 0) {
+                                cc.chunk_x = gcx;
+                                cc.chunk_z = gcz;
+                            }
+                            cc
+                        })
+                    } else {
+                        None
+                    };
+                    (gcx, gcz, cc)
+                },
+            )
+            .collect();
         for (x, z, chunk) in results {
             match chunk {
                 Some(chunk) => {
@@ -2223,12 +2363,24 @@ fn parse_nbt_file_auto(path: &Path) -> Option<Value> {
     }
     let raw = std::fs::read(path).ok()?;
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let decompressed = read_bounded(GzDecoder::new(&raw[..]), MAX_DECOMPRESSED_BYTES, raw.len().saturating_mul(4))?;
+        let mut decompressed = Vec::new();
+        if !read_bounded_into(
+            GzDecoder::new(&raw[..]),
+            MAX_DECOMPRESSED_BYTES,
+            raw.len().saturating_mul(4),
+            &mut decompressed,
+        ) {
+            return None;
+        }
         fastnbt::from_bytes(&decompressed).ok()
     } else if raw.len() >= 2 && raw[0] == 0x78 {
-        if let Some(decompressed) =
-            read_bounded(ZlibDecoder::new(&raw[..]), MAX_DECOMPRESSED_BYTES, raw.len().saturating_mul(4))
-        {
+        let mut decompressed = Vec::new();
+        if read_bounded_into(
+            ZlibDecoder::new(&raw[..]),
+            MAX_DECOMPRESSED_BYTES,
+            raw.len().saturating_mul(4),
+            &mut decompressed,
+        ) {
             if let Ok(v) = fastnbt::from_bytes(&decompressed) {
                 return Some(v);
             }
@@ -2689,9 +2841,9 @@ pub fn load_world_region(
     let sx = coords.size_x();
     let sz = coords.size_z();
     let air_state = BlockState::new("minecraft:air".to_string(), BTreeMap::new());
-    let mut palette = vec![air_state.clone()];
     let mut palette_map: HashMap<String, u16> = HashMap::new();
     palette_map.insert(air_state.canonical_key.clone(), 0);
+    let mut palette = vec![air_state];
 
     let mut biome_palette = vec!["minecraft:plains".to_string()];
     let mut biome_map: HashMap<String, u16> = HashMap::new();
@@ -2770,16 +2922,35 @@ pub fn load_world_region(
                     if by_s > by_e {
                         continue;
                     }
-                    for lby in by_s..=by_e {
-                        let gby = (sec_by0 + lby - min_by) as usize;
-                        for lbz in bz_s..=bz_e {
-                            let gbz = (chunk_bz0 + lbz - min_bz) as usize;
-                            let dst_row = (gby * bsz + gbz) * bsx;
-                            let src_row = (lby as usize * 4 + lbz as usize) * 4;
-                            for lbx in bx_s..=bx_e {
-                                let gbx = (chunk_bx0 + lbx - min_bx) as usize;
-                                let local_b = sec.biome_indices.get(src_row + lbx as usize).copied().unwrap_or(0) as usize;
-                                biomes[dst_row + gbx] = global_biome_remap.get(local_b).copied().unwrap_or(0);
+                    match &sec.biome_indices {
+                        SectionBiomes::Uniform(local_b) => {
+                            let gb = global_biome_remap.get(*local_b as usize).copied().unwrap_or(0);
+                            if gb != 0 {
+                                for lby in by_s..=by_e {
+                                    let gby = (sec_by0 + lby - min_by) as usize;
+                                    for lbz in bz_s..=bz_e {
+                                        let gbz = (chunk_bz0 + lbz - min_bz) as usize;
+                                        let dst_row = (gby * bsz + gbz) * bsx;
+                                        let gbx0 = (chunk_bx0 + bx_s - min_bx) as usize;
+                                        let gbx1 = (chunk_bx0 + bx_e - min_bx) as usize;
+                                        biomes[dst_row + gbx0..=dst_row + gbx1].fill(gb);
+                                    }
+                                }
+                            }
+                        }
+                        SectionBiomes::Dense(b_idx) => {
+                            for lby in by_s..=by_e {
+                                let gby = (sec_by0 + lby - min_by) as usize;
+                                for lbz in bz_s..=bz_e {
+                                    let gbz = (chunk_bz0 + lbz - min_bz) as usize;
+                                    let dst_row = (gby * bsz + gbz) * bsx;
+                                    let src_row = (lby as usize * 4 + lbz as usize) * 4;
+                                    for lbx in bx_s..=bx_e {
+                                        let gbx = (chunk_bx0 + lbx - min_bx) as usize;
+                                        let local_b = b_idx.get(src_row + lbx as usize).copied().unwrap_or(0) as usize;
+                                        biomes[dst_row + gbx] = global_biome_remap.get(local_b).copied().unwrap_or(0);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2797,16 +2968,34 @@ pub fn load_world_region(
             let gz = (i64::from(cc.chunk_z) * 16 + zs.start as i64 - i64::from(coords.min_z)) as usize;
             for sec in cc.sections {
                 let base_y = i64::from(sec.sec_y) * 16 - i64::from(coords.min_y);
-                for ly in local_range(coords.min_y, coords.max_y, sec.sec_y) {
-                    let gy = (base_y + ly as i64) as usize;
-                    for (dz, lz) in zs.clone().enumerate() {
-                        let dst = (gy * sz + gz + dz) * sx + gx;
-                        let src = ly * 256 + lz * 16 + xs.start;
-                        let row = &mut blocks[dst..dst + xs.len()];
-                        let ids = &sec.block_indices[src..src + xs.len()];
-                        for (out, &id) in row.iter_mut().zip(ids) {
-                            *out = global_block_remap[id as usize];
-                            any_non_air |= *out;
+                match sec.block_indices {
+                    SectionBlocks::Uniform(id) => {
+                        let gid = global_block_remap[id as usize];
+                        if gid == 0 {
+                            continue;
+                        }
+                        any_non_air |= gid;
+                        for ly in local_range(coords.min_y, coords.max_y, sec.sec_y) {
+                            let gy = (base_y + ly as i64) as usize;
+                            for dz in 0..zs.len() {
+                                let dst = (gy * sz + gz + dz) * sx + gx;
+                                blocks[dst..dst + xs.len()].fill(gid);
+                            }
+                        }
+                    }
+                    SectionBlocks::Dense(block_indices) => {
+                        for ly in local_range(coords.min_y, coords.max_y, sec.sec_y) {
+                            let gy = (base_y + ly as i64) as usize;
+                            for (dz, lz) in zs.clone().enumerate() {
+                                let dst = (gy * sz + gz + dz) * sx + gx;
+                                let src = ly * 256 + lz * 16 + xs.start;
+                                let row = &mut blocks[dst..dst + xs.len()];
+                                let ids = &block_indices[src..src + xs.len()];
+                                for (out, &id) in row.iter_mut().zip(ids) {
+                                    *out = global_block_remap[id as usize];
+                                    any_non_air |= *out;
+                                }
+                            }
                         }
                     }
                 }

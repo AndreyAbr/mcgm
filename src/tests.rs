@@ -1212,7 +1212,6 @@ mod suite {
             solid_tris: vec![],
             translucent_tris: vec![tri_trans],
             foliage_tris: Vec::new(),
-            has_cutout: false,
             stats: Default::default(),
         };
         let col = CollisionBox {
@@ -1463,7 +1462,6 @@ mod suite {
             }],
             translucent_tris: Vec::new(),
             foliage_tris: Vec::new(),
-            has_cutout: false,
             stats: Default::default(),
             bounds_min: [0.0, 0.0, 0.0],
             bounds_max: [100.0, 100.0, 100.0],
@@ -1495,7 +1493,7 @@ mod suite {
 
         // Unknown modded pebble-sized block with small Elements AABB (3x2x3 MC pixels)
         let custom_pebble = make_state("somemod:tiny_artifact", &[]);
-        let mut faces = HashMap::new();
+        let mut faces = std::collections::BTreeMap::new();
         faces.insert(
             FaceDir::Up,
             ModelFace {
@@ -1580,7 +1578,6 @@ mod suite {
 
         let preset = get_lighting_preset("minecraft");
         assert_eq!(preset.prop_disableselfshadowing, "0");
-        assert_eq!(preset.fog_end, "8500");
 
         let tmp = std::env::temp_dir().join(format!("mcgm_test_farz_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1694,7 +1691,7 @@ mod suite {
         let mushroom = make_state("minecraft:brown_mushroom", &[]);
 
         let make_cross_el = |angle: f32| {
-            let mut faces = HashMap::new();
+            let mut faces = std::collections::BTreeMap::new();
             let mf = |tex: &str| ModelFace {
                 uv: Some([0.0, 0.0, 16.0, 16.0]),
                 texture: tex.to_string(),
@@ -2074,7 +2071,7 @@ mod suite {
             player_spawn_mc: None,
         };
 
-        let mut grass_faces = HashMap::new();
+        let mut grass_faces = std::collections::BTreeMap::new();
         grass_faces.insert(
             FaceDir::Up,
             ModelFace {
@@ -2103,8 +2100,8 @@ mod suite {
 
         assert_eq!(f1.doors.len(), 2);
         assert_eq!(f1.buttons.len(), 1);
-        assert!(f1.flat_water_voxels.contains(&(3, 61, 3)));
         assert_eq!(f1.lights.len(), 1);
+        assert_eq!(f1.lights[0].pos, f2.lights[0].pos);
         assert_eq!(f1.doors[0].mc_pos, f2.doors[0].mc_pos);
         assert_eq!(f1.doors[1].mc_pos, f2.doors[1].mc_pos);
         assert_eq!(r1, r2);
@@ -2166,15 +2163,13 @@ mod suite {
         let cached_atlas_vtf = vtf_stage.join(format!("atlas_{}.vtf", h1));
         std::fs::write(&cached_atlas_vtf, b"CACHED_VTF").unwrap();
 
-        // Mock VTFCmd that logs every invocation and writes a dummy .vtf
-        let calls_log = tmp.join("vtfcmd_calls.txt");
+        // Concurrent mock processes must not compete for a single log file.
+        let atlas_call = work_dir.join(format!("atlas_{h1}.called"));
+        let sign_call = work_dir.join("sign_atlas.called");
         let mock_vtfcmd = tmp.join("mock_vtfcmd.cmd");
         std::fs::write(
             &mock_vtfcmd,
-            format!(
-                "@echo off\r\necho %* >> \"{}\"\r\nfor %%F in (%2) do echo DUMMY > \"%~4\\%%~nF.vtf\"\r\n",
-                calls_log.display()
-            ),
+            "@echo off\r\necho called>\"%~dpn2.called\"\r\necho DUMMY > \"%~4\\%~n2.vtf\"\r\n",
         )
         .unwrap();
 
@@ -2205,13 +2200,26 @@ mod suite {
         )
         .unwrap();
 
-        let log_txt = std::fs::read_to_string(&calls_log).unwrap_or_default();
-        assert!(
-            !log_txt.contains(&format!("atlas_{}.png", h1)),
-            "VTFCmd must be skipped for cached atlas, got log: {}",
-            log_txt
-        );
-        assert!(log_txt.contains("sign_atlas.png"));
+        assert!(atlas_call.is_file());
+        assert_ne!(std::fs::read(&cached_atlas_vtf).unwrap(), b"CACHED_VTF");
+        std::fs::remove_file(&atlas_call).unwrap();
+        std::fs::remove_file(&sign_call).unwrap();
+        std::fs::write(&sign_png, b"changed").unwrap();
+        compile_materials(
+            &tools,
+            "mcgm",
+            &atlas_png,
+            &sign_png,
+            &HashMap::new(),
+            &[],
+            &addon_dir,
+            false,
+            true,
+        )
+        .unwrap();
+
+        assert!(!atlas_call.exists(), "cached atlas should skip VTFCmd");
+        assert!(sign_call.is_file(), "modified sign must be rebuilt");
         let materials = addon_dir.join("materials/models/mcgm");
         for (name, factor) in crate::mesher::AO_MATERIALS {
             let text = std::fs::read_to_string(materials.join(format!("{name}.vmt"))).unwrap();
@@ -2234,7 +2242,7 @@ mod suite {
                     .join(format!("atlas_{}.vtf", h1))
             )
             .unwrap(),
-            b"CACHED_VTF"
+            b"DUMMY \r\n"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2395,7 +2403,7 @@ mod suite {
 
         let air = make_state("minecraft:air", &[]);
         let leaves = make_state("minecraft:oak_leaves", &[]);
-        let mut faces = HashMap::new();
+        let mut faces = std::collections::BTreeMap::new();
         faces.insert(
             FaceDir::Up,
             ModelFace {
@@ -2504,7 +2512,6 @@ mod suite {
             }],
             translucent_tris: Vec::new(),
             foliage_tris: Vec::new(),
-            has_cutout: false,
             stats: Default::default(),
         };
         let boxes = vec![
@@ -2683,21 +2690,24 @@ mod suite {
         .unwrap();
         std::fs::write(&addon_mdl, b"IDST").unwrap();
 
-        assert!(!qc_cache_signature_matches(&qc, &addon_mdl), "missing .mcgm_hash must invalidate legacy cache");
-        write_qc_cache_signature(&qc, &addon_mdl);
-        assert!(qc_cache_signature_matches(&qc, &addon_mdl));
+        for ext in ["vvd", "dx90.vtx", "phy"] {
+            std::fs::write(addon_mdl.with_extension(ext), b"DATA").unwrap();
+        }
+        assert!(!qc_cache_signature_matches(&qc, &addon_mdl, "studio-a"), "missing .mcgm_hash must invalidate legacy cache");
+        write_qc_cache_signature(&qc, &addon_mdl, "studio-a");
+        assert!(qc_cache_signature_matches(&qc, &addon_mdl, "studio-a"));
 
         std::fs::write(
             &qc,
             "$modelname \"mcgm/chunk_0_0.mdl\"\n$surfaceprop \"rock\"\n$collisionmodel \"chunk_0_0_phys.smd\" {\n}\n",
         )
         .unwrap();
-        assert!(!qc_cache_signature_matches(&qc, &addon_mdl), "changing QC surfaceprop must invalidate cache");
+        assert!(!qc_cache_signature_matches(&qc, &addon_mdl, "studio-a"), "changing QC surfaceprop must invalidate cache");
 
-        write_qc_cache_signature(&qc, &addon_mdl);
-        assert!(qc_cache_signature_matches(&qc, &addon_mdl));
+        write_qc_cache_signature(&qc, &addon_mdl, "studio-a");
+        assert!(qc_cache_signature_matches(&qc, &addon_mdl, "studio-a"));
         std::fs::write(&phys, "version 1\n// modified\nend\n").unwrap();
-        assert!(!qc_cache_signature_matches(&qc, &addon_mdl), "changing phys SMD must invalidate cache");
+        assert!(!qc_cache_signature_matches(&qc, &addon_mdl, "studio-a"), "changing phys SMD must invalidate cache");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -4069,14 +4079,17 @@ mod suite {
         )
         .unwrap();
         std::fs::write(&addon_mdl, b"IDST").unwrap();
+        for ext in ["vvd", "dx90.vtx", "phy"] {
+            std::fs::write(addon_mdl.with_extension(ext), b"DATA").unwrap();
+        }
 
-        write_qc_cache_signature(&qc, &addon_mdl);
-        assert!(qc_cache_signature_matches(&qc, &addon_mdl));
+        write_qc_cache_signature(&qc, &addon_mdl, "studio-a");
+        assert!(qc_cache_signature_matches(&qc, &addon_mdl, "studio-a"));
 
         // Modify only the visual $body SMD without touching .qc or _phys.smd
         std::fs::write(&body_smd, "version 1\nnodes\nend\ntriangles\nmat2_changed\nend\n").unwrap();
         assert!(
-            !qc_cache_signature_matches(&qc, &addon_mdl),
+            !qc_cache_signature_matches(&qc, &addon_mdl, "studio-a"),
             "changing $body SMD must invalidate QC cache signature"
         );
         let _ = std::fs::remove_dir_all(&tmp);
@@ -4138,6 +4151,15 @@ mod suite {
             unlit_emissive: true,
         }];
         compile_animated_materials(&tools, "custom_mc", &anim_entries, &addon_dir, false).unwrap();
+        let anim = addon_dir.join("materials/models/custom_mc/anim_lava.vtf");
+        let original = std::fs::read(&anim).unwrap();
+        let reuse = || crate::compiler::compile_animated_materials_ex(
+            &tools, "custom_mc", &anim_entries, &addon_dir, false, true,
+        ).unwrap().cache_hits;
+        assert_eq!(reuse(), 1);
+        std::fs::write(&anim, vec![0; original.len()]).unwrap();
+        assert_eq!(reuse(), 0);
+        assert_eq!(std::fs::read(&anim).unwrap(), original);
         assert!(addon_dir.join("materials/models/custom_mc/anim_lava.vmt").is_file());
         assert!(
             !game_dir.join("materials/models/custom_mc/anim_lava.vmt").exists(),
@@ -4167,7 +4189,7 @@ mod suite {
         let air = make_state("minecraft:air", &[]);
         let leaf = make_state("minecraft:oak_leaves", &[]);
 
-        let mut faces = HashMap::new();
+        let mut faces = std::collections::BTreeMap::new();
         faces.insert(
             FaceDir::Up,
             ModelFace {
@@ -4259,7 +4281,6 @@ mod suite {
             doors: Vec::new(),
             door_block_names: HashSet::new(),
             door_voxels: HashSet::new(),
-            flat_water_voxels: HashSet::new(),
             buttons: Vec::new(),
             spawn_points_mc: Vec::new(),
             skip_mesh_bits: Vec::new(),
@@ -4849,7 +4870,6 @@ mod suite {
             solid_tris: vec![tri_cutout],
             translucent_tris: vec![],
             foliage_tris: Vec::new(),
-            has_cutout: true,
             stats: Default::default(),
         };
         let col = CollisionBox {
@@ -4876,7 +4896,7 @@ mod suite {
         let leaves = make_state("minecraft:oak_leaves", &[]);
         let grass = make_state("minecraft:short_grass", &[]);
 
-        let mut leaf_faces = HashMap::new();
+        let mut leaf_faces = std::collections::BTreeMap::new();
         leaf_faces.insert(
             FaceDir::Up,
             ModelFace {
@@ -4898,7 +4918,7 @@ mod suite {
             uvlock: false,
         }]);
 
-        let mut grass_faces = HashMap::new();
+        let mut grass_faces = std::collections::BTreeMap::new();
         grass_faces.insert(
             FaceDir::North,
             ModelFace {
@@ -5082,7 +5102,7 @@ mod suite {
         assets.insert_entry("assets/minecraft/textures/block/water_still.png", encode_png_bytes(&img));
         assets.insert_entry("assets/minecraft/textures/block/water_flow.png", encode_png_bytes(&img));
 
-        let mut stair_faces = HashMap::new();
+        let mut stair_faces = std::collections::BTreeMap::new();
         stair_faces.insert(
             FaceDir::Down,
             ModelFace {
@@ -5365,7 +5385,6 @@ mod suite {
             doors: Vec::new(),
             door_block_names: HashSet::new(),
             door_voxels: HashSet::new(),
-            flat_water_voxels: HashSet::new(),
             buttons: Vec::new(),
             spawn_points_mc: Vec::new(),
             skip_mesh_bits: Vec::new(),
@@ -5770,27 +5789,32 @@ mod suite {
         std::fs::write(
             &mock_studiomdl,
             "@echo off\r\n\
-            setlocal enabledelayedexpansion\r\n\
             set \"GAME=\"\r\n\
-            set \"NEXT_GAME=\"\r\n\
             set \"QC=\"\r\n\
-            for %%A in (%*) do (\r\n\
-                if defined NEXT_GAME (\r\n\
-                    set \"GAME=%%~A\"\r\n\
-                    set \"NEXT_GAME=\"\r\n\
-                ) else if \"%%~A\"==\"-game\" (\r\n\
-                    set \"NEXT_GAME=1\"\r\n\
-                ) else (\r\n\
-                    set \"QC=%%~nA\"\r\n\
-                )\r\n\
+            :parse\r\n\
+            if \"%~1\"==\"\" goto done\r\n\
+            if /I \"%~1\"==\"-game\" (\r\n\
+                set \"GAME=%~2\"\r\n\
+                shift\r\n\
+                shift\r\n\
+                goto parse\r\n\
             )\r\n\
-            if \"!QC!\"==\"fail_chunk\" exit /b 1\r\n\
-            mkdir \"!GAME!\\models\\custom_mc\\gm_map\" 2>nul\r\n\
-            echo NEW_MDL_!QC!>\"!GAME!\\models\\custom_mc\\gm_map\\!QC!.mdl\"\r\n\
-            echo NEW_VVD_!QC!>\"!GAME!\\models\\custom_mc\\gm_map\\!QC!.vvd\"\r\n\
-            echo NEW_DX90_!QC!>\"!GAME!\\models\\custom_mc\\gm_map\\!QC!.dx90.vtx\"\r\n\
-            echo NEW_VTX_!QC!>\"!GAME!\\models\\custom_mc\\gm_map\\!QC!.vtx\"\r\n\
-            echo NEW_PHY_!QC!>\"!GAME!\\models\\custom_mc\\gm_map\\!QC!.phy\"\r\n\
+            set \"QC=%~1\"\r\n\
+            shift\r\n\
+            goto parse\r\n\
+            :done\r\n\
+            if not defined GAME exit /b 2\r\n\
+            if not defined QC exit /b 3\r\n\
+            set \"STEM=\"\r\n\
+            for %%F in (\"%QC%\") do set \"STEM=%%~nF\"\r\n\
+            if not defined STEM exit /b 4\r\n\
+            if /I \"%STEM%\"==\"fail_chunk\" exit /b 1\r\n\
+            if not exist \"%GAME%\\models\\custom_mc\\gm_map\" mkdir \"%GAME%\\models\\custom_mc\\gm_map\"\r\n\
+            > \"%GAME%\\models\\custom_mc\\gm_map\\%STEM%.mdl\" echo NEW_MDL_%STEM%\r\n\
+            > \"%GAME%\\models\\custom_mc\\gm_map\\%STEM%.vvd\" echo NEW_VVD_%STEM%\r\n\
+            > \"%GAME%\\models\\custom_mc\\gm_map\\%STEM%.dx90.vtx\" echo NEW_DX90_%STEM%\r\n\
+            > \"%GAME%\\models\\custom_mc\\gm_map\\%STEM%.vtx\" echo NEW_VTX_%STEM%\r\n\
+            > \"%GAME%\\models\\custom_mc\\gm_map\\%STEM%.phy\" echo NEW_PHY_%STEM%\r\n\
             exit /b 0\r\n",
         )
         .unwrap();
@@ -6167,7 +6191,6 @@ mod suite {
             }],
             translucent_tris: Vec::new(),
             foliage_tris: Vec::new(),
-            has_cutout: false,
             stats: Default::default(),
         };
         let art_a = emit_chunk_smds_and_qcs(&cm, &[], &work_a.join("smd"), &cat_a, 64, "gm_map_alpha").unwrap();
@@ -6578,7 +6601,6 @@ mod suite {
             }],
             translucent_tris: Vec::new(),
             foliage_tris: Vec::new(),
-            has_cutout: false,
             stats: Default::default(),
         };
         let boxes: Vec<CollisionBox> = (0..7)
@@ -6627,11 +6649,10 @@ mod suite {
             zw.finish().unwrap();
         };
 
-        let vtf_stage_dir = work_dir.join("vtf_stage");
         let mock_vtfcmd = tmp.join("mock_vtfcmd.cmd");
         std::fs::write(
             &mock_vtfcmd,
-            "@echo off\r\necho %*>\"%~4\\%~n2.called\"\r\ncopy /y \"%~2\" \"%~4\\%~n2.vtf\" >nul\r\n",
+            "@echo off\r\necho %*>\"%~dpn2.called\"\r\ncopy /y \"%~2\" \"%~4\\%~n2.vtf\" >nul\r\n",
         )
         .unwrap();
 
@@ -6666,7 +6687,7 @@ mod suite {
         crate::atlas::save_png_fast(&atlas1.image, &atlas_png_1).unwrap();
         crate::atlas::save_png_fast(&ImageBuffer::new(16, 16), &sign_png).unwrap();
         compile_materials(&tools, "custom_mc", &atlas_png_1, &sign_png, &HashMap::new(), &[], &addon_dir, false, true).unwrap();
-        let called_h1 = vtf_stage_dir.join(format!("atlas_{}.called", h1));
+        let called_h1 = work_dir.join(format!("atlas_{}.called", h1));
         assert!(called_h1.is_file(), "initial atlas must invoke VTFCmd");
 
         // 2. Identical JAR -> same hash & VTF cache hit (VTFCmd skipped for atlas)
@@ -6689,7 +6710,7 @@ mod suite {
         let atlas_png_2 = work_dir.join(format!("atlas_{}.png", h2));
         crate::atlas::save_png_fast(&atlas2.image, &atlas_png_2).unwrap();
         compile_materials(&tools, "custom_mc", &atlas_png_2, &sign_png, &HashMap::new(), &[], &addon_dir, false, true).unwrap();
-        let called_h2 = vtf_stage_dir.join(format!("atlas_{}.called", h2));
+        let called_h2 = work_dir.join(format!("atlas_{}.called", h2));
         assert!(called_h2.is_file(), "changed PNG must invoke VTFCmd for new atlas");
 
         let args = std::fs::read_to_string(&called_h2).unwrap();
@@ -7386,7 +7407,7 @@ mod suite {
         std::fs::write(snap_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 
         let coords = WorldCoords { min_x: 0, min_y: 63, min_z: 0, max_x: 3, max_y: 64, max_z: 1 };
-        let snap = LoadedModSnapshot::load_and_validate(&snap_dir, &coords, "overworld").unwrap();
+        let mut snap = LoadedModSnapshot::load_and_validate(&snap_dir, &coords, "overworld").unwrap();
         assert_eq!(snap.report.unique_meshes, 2);
         assert_eq!(snap.report.covered_blocks, 3);
 
@@ -7413,7 +7434,7 @@ mod suite {
         grid.blocks[idx3] = 2; // corner pipe C
 
         // Even if Rust had a fallback model for unknownmod:pipe, snapshot must replace it cleanly with zero duplicates
-        let mut cube_faces = HashMap::new();
+        let mut cube_faces = std::collections::BTreeMap::new();
         for dir in [FaceDir::North, FaceDir::South, FaceDir::East, FaceDir::West, FaceDir::Up, FaceDir::Down] {
             cube_faces.insert(dir, ModelFace {
                 uv: Some([0.0, 0.0, 16.0, 16.0]),
@@ -7527,7 +7548,7 @@ mod suite {
         grid.blocks[idx1] = 1;
         grid.blocks[idx2] = 2;
 
-        let mut cube_faces = HashMap::new();
+        let mut cube_faces = std::collections::BTreeMap::new();
         for dir in [FaceDir::North, FaceDir::South, FaceDir::East, FaceDir::West, FaceDir::Up, FaceDir::Down] {
             cube_faces.insert(dir, ModelFace { uv: None, texture: "minecraft:block/stone".into(), rotation: 0, tint_index: None, cullface: None });
         }
@@ -7596,7 +7617,7 @@ mod suite {
         std::fs::write(snap_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 
         let coords = WorldCoords { min_x: 0, min_y: 63, min_z: 0, max_x: 3, max_y: 64, max_z: 1 };
-        let snap = LoadedModSnapshot::load_and_validate(&snap_dir, &coords, "overworld").unwrap();
+        let mut snap = LoadedModSnapshot::load_and_validate(&snap_dir, &coords, "overworld").unwrap();
         assert_eq!(snap.report.covered_blocks, 1);
         assert_eq!(snap.report.full_blocks, 0);
         assert_eq!(snap.report.partial_blocks, 1);
@@ -7639,7 +7660,7 @@ mod suite {
         grid.blocks[idx1] = 2; // partial
         grid.blocks[idx2] = 1; // fallback vanilla stone
 
-        let mut cube_faces = HashMap::new();
+        let mut cube_faces = std::collections::BTreeMap::new();
         for dir in [FaceDir::North, FaceDir::South, FaceDir::East, FaceDir::West, FaceDir::Up, FaceDir::Down] {
             cube_faces.insert(dir, ModelFace { uv: None, texture: "minecraft:block/stone".into(), rotation: 0, tint_index: None, cullface: None });
         }
@@ -7721,7 +7742,7 @@ mod suite {
         std::fs::write(snap_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
 
         let coords = WorldCoords { min_x: 12, min_y: 62, min_z: -3, max_x: 12, max_y: 62, max_z: -3 };
-        let snap = LoadedModSnapshot::load_and_validate(&snap_dir, &coords, "overworld").unwrap();
+        let mut snap = LoadedModSnapshot::load_and_validate(&snap_dir, &coords, "overworld").unwrap();
 
         let mut assets = AssetIndex::empty();
         snap.register_textures(&mut assets);
@@ -8070,7 +8091,6 @@ mod suite {
                 }],
                 translucent_tris: Vec::new(),
                 foliage_tris: Vec::new(),
-                has_cutout: false,
                 stats: Default::default(),
             };
             // Each chunk has 5 Rock (primary), 2 Wood (secondary), 1 Metal (secondary)
@@ -9279,7 +9299,7 @@ mod suite {
 
     fn make_full_cube_model_diff_tex(tex_ref: &str) -> crate::assets::ResolvedBlockModel {
         use crate::assets::{FaceDir, ModelElement, ModelFace, ResolvedBlockModel};
-        let mut faces = std::collections::HashMap::new();
+        let mut faces = std::collections::BTreeMap::new();
         for dir in [
             FaceDir::Down,
             FaceDir::Up,
@@ -9486,7 +9506,7 @@ mod suite {
         use crate::assets::{FaceDir, ModelElement, ModelFace, ResolvedBlockModel};
         let air = make_state("minecraft:air", &[]);
         let grass = make_state("minecraft:grass_block", &[]);
-        let mut faces = HashMap::new();
+        let mut faces = std::collections::BTreeMap::new();
         for dir in [FaceDir::Down, FaceDir::Up, FaceDir::North, FaceDir::South, FaceDir::West, FaceDir::East] {
             faces.insert(
                 dir,
@@ -9538,7 +9558,7 @@ mod suite {
         let air = make_state("minecraft:air", &[]);
         let grass = make_state("minecraft:grass_block", &[("snowy", "false")]);
 
-        let mut base_faces = HashMap::new();
+        let mut base_faces = std::collections::BTreeMap::new();
         for dir in [FaceDir::Down, FaceDir::Up, FaceDir::North, FaceDir::South, FaceDir::West, FaceDir::East] {
             let tex = match dir {
                 FaceDir::Up => "minecraft:block/grass_block_top",
@@ -9556,7 +9576,7 @@ mod suite {
                 },
             );
         }
-        let mut overlay_faces = HashMap::new();
+        let mut overlay_faces = std::collections::BTreeMap::new();
         for dir in [FaceDir::North, FaceDir::South, FaceDir::West, FaceDir::East] {
             overlay_faces.insert(
                 dir,
@@ -9640,7 +9660,7 @@ mod suite {
         let snow2 = make_state("minecraft:snow", &[("layers", "2")]);
 
         let make_snow_model = |h: f32| {
-            let mut faces = HashMap::new();
+            let mut faces = std::collections::BTreeMap::new();
             for dir in [FaceDir::Down, FaceDir::Up, FaceDir::North, FaceDir::South, FaceDir::West, FaceDir::East] {
                 faces.insert(
                     dir,
@@ -9735,7 +9755,7 @@ mod suite {
         let grass_block = make_state("minecraft:grass_block", &[]);
         let short_grass = make_state("minecraft:short_grass", &[]);
 
-        let mut grass_faces = HashMap::new();
+        let mut grass_faces = std::collections::BTreeMap::new();
         grass_faces.insert(
             FaceDir::North,
             ModelFace {
@@ -10797,5 +10817,550 @@ mod suite {
         assert!(atmo_lua.contains("1200,1250,1300,1350"));
         assert!(crate::glua::generate_mcgm_atmosphere_autorun().contains("IsEyesInWater"));
         assert!(crate::glua::generate_mcgm_physics_autorun().contains("local VERSION = 5"));
+    }
+
+    #[test]
+    fn test_collision_multi_y_stairs_no_step_leak_and_spatial_equivalence() {
+        // Place stairs at three distinct Y levels (y=1, y=3, y=4) with different (x, z)
+        // and facings so any un-cleared step_masks bit from lower Y leaks upward.
+        let coords = WorldCoords {
+            min_x: 0,
+            max_x: 7,
+            min_y: 0,
+            max_y: 5,
+            min_z: 0,
+            max_z: 7,
+        };
+        let air = make_state("minecraft:air", &[]);
+        let stair_y1 = make_state(
+            "minecraft:oak_stairs",
+            &[("facing", "north"), ("half", "bottom")],
+        );
+        let stair_y3 = make_state(
+            "minecraft:oak_stairs",
+            &[("facing", "east"), ("half", "top")],
+        );
+        let stair_y4 = make_state(
+            "minecraft:oak_stairs",
+            &[("facing", "south"), ("half", "bottom")],
+        );
+        let mut blocks = vec![0u16; coords.size_x() * coords.size_y() * coords.size_z()];
+        let set = |blocks: &mut [u16], x: i32, y: i32, z: i32, id: u16| {
+            let idx = ((y - coords.min_y) as usize * coords.size_z() + (z - coords.min_z) as usize)
+                * coords.size_x()
+                + (x - coords.min_x) as usize;
+            blocks[idx] = id;
+        };
+        set(&mut blocks, 2, 1, 2, 1);
+        set(&mut blocks, 5, 3, 4, 2);
+        set(&mut blocks, 1, 4, 5, 3);
+        let grid = VoxelGrid {
+            coords,
+            palette: vec![air, stair_y1, stair_y3, stair_y4],
+            air_id: 0,
+            blocks,
+            biome_palette: vec!["minecraft:plains".to_string()],
+            biomes: vec![0; coords.size_x() * coords.size_y() * coords.size_z()],
+            signs: HashMap::new(),
+            player_spawn_mc: None,
+        };
+
+        let origin = [0.0, 0.0, 0.0];
+        let scale = 39.37;
+        let col = crate::collision::build_world_collision_with_chunk_size(&grid, origin, scale, 64);
+        let stair_boxes: Vec<&crate::collision::CollisionBox> = col
+            .all_solid_boxes
+            .iter()
+            .filter(|b| b.block_class == "stairs")
+            .collect();
+
+        // Each single stair block has exactly 1 base box + 1 step box = 2 boxes (total 6).
+        assert_eq!(
+            stair_boxes.len(),
+            6,
+            "expected exactly 6 stair boxes (no cross-Y step leak), got {}",
+            stair_boxes.len()
+        );
+
+        let is_covered = |mc_x: f64, mc_y: f64, mc_z: f64| -> bool {
+            let sx = mc_x * scale;
+            let sy = -mc_z * scale;
+            let sz = mc_y * scale;
+            stair_boxes.iter().any(|b| {
+                let c = b.box_coords;
+                let min_x = c[0].min(c[3]) - 1e-4;
+                let max_x = c[0].max(c[3]) + 1e-4;
+                let min_y = c[1].min(c[4]) - 1e-4;
+                let max_y = c[1].max(c[4]) + 1e-4;
+                let min_z = c[2].min(c[5]) - 1e-4;
+                let max_z = c[2].max(c[5]) + 1e-4;
+                sx >= min_x && sx <= max_x && sy >= min_y && sy <= max_y && sz >= min_z && sz <= max_z
+            })
+        };
+
+        // Stair at (2,1,2) facing=north, half=bottom: base y=[1.0,1.5], step z=[2.0,2.5], y=[1.5,2.0]
+        assert!(is_covered(2.5, 1.25, 2.25));
+        assert!(is_covered(2.5, 1.25, 2.75));
+        assert!(is_covered(2.5, 1.75, 2.25));
+        assert!(!is_covered(2.5, 1.75, 2.75));
+        // Must NOT leak upward to y=3 or y=4 above (2, *, 2)
+        assert!(!is_covered(2.5, 3.25, 2.25));
+        assert!(!is_covered(2.5, 3.75, 2.25));
+        assert!(!is_covered(2.5, 4.75, 2.25));
+
+        // Stair at (5,3,4) facing=east, half=top: base y=[3.5,4.0], step x=[5.5,6.0], y=[3.0,3.5]
+        assert!(is_covered(5.25, 3.75, 4.5));
+        assert!(is_covered(5.75, 3.75, 4.5));
+        assert!(is_covered(5.75, 3.25, 4.5));
+        assert!(!is_covered(5.25, 3.25, 4.5));
+        // Must NOT leak upward to y=4 above (5, *, 4)
+        assert!(!is_covered(5.75, 4.25, 4.5));
+        assert!(!is_covered(5.75, 4.75, 4.5));
+
+        // Stair at (1,4,5) facing=south, half=bottom: base y=[4.0,4.5], step z=[5.5,6.0], y=[4.5,5.0]
+        assert!(is_covered(1.5, 4.25, 5.25));
+        assert!(is_covered(1.5, 4.25, 5.75));
+        assert!(is_covered(1.5, 4.75, 5.75));
+        assert!(!is_covered(1.5, 4.75, 5.25));
+    }
+
+    #[test]
+    fn test_select_best_vanilla_jar_early_exit_and_exact_match() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mcgm_jar_select_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_mock_jar = |name: &str, world_version: i32| -> std::path::PathBuf {
+            let p = tmp.join(name);
+            let file = std::fs::File::create(&p).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("version.json", opts).unwrap();
+            let body = format!("{{\"world_version\":{}}}", world_version);
+            std::io::Write::write_all(&mut zip, body.as_bytes()).unwrap();
+            zip.start_file("assets/minecraft/textures/block/stone.png", opts)
+                .unwrap();
+            std::io::Write::write_all(&mut zip, b"PNG").unwrap();
+            zip.finish().unwrap();
+            p
+        };
+
+        let jar_old = make_mock_jar("1.20.4.jar", 3700);
+        let jar_loader = make_mock_jar("fabric-loader-1.21.4.jar", 4189);
+        let jar_exact = make_mock_jar("1.21.4.jar", 4189);
+        let jar_new = make_mock_jar("1.21.5.jar", 4325);
+
+        let wv = crate::anvil::WorldVersionInfo {
+            data_version: Some(4189),
+            name: Some("1.21.4".to_string()),
+        };
+        let candidates = vec![
+            ("1.20.4".to_string(), jar_old.clone()),
+            ("fabric-loader-1.21.4".to_string(), jar_loader.clone()),
+            ("1.21.4".to_string(), jar_exact.clone()),
+            ("1.21.5".to_string(), jar_new.clone()),
+        ];
+        let hint = tmp.join("last-jar");
+        let unnamed = crate::anvil::WorldVersionInfo { data_version: Some(4189), name: None };
+        let pick = || crate::assets::select_with_version_hint(
+            candidates.clone(), Some(&unnamed), Some(&hint),
+        ).unwrap();
+        assert_eq!(pick(), (jar_exact.clone(), true));
+        assert!(hint.is_file());
+        assert_eq!(pick(), (jar_exact.clone(), true));
+        for wrong in [&jar_old, &jar_loader] {
+            std::fs::write(&hint, format!("4189\n{}", wrong.display())).unwrap();
+            assert_eq!(pick(), (jar_exact.clone(), true));
+        }
+        let (picked, exact) =
+            crate::assets::select_best_vanilla_jar_detailed(candidates, Some(&wv)).unwrap();
+        assert_eq!(picked, jar_exact, "must prefer exact non-loader JAR match");
+        assert!(exact);
+
+        let wv_fb = crate::anvil::WorldVersionInfo {
+            data_version: Some(4000),
+            name: None,
+        };
+        let candidates_fb = vec![
+            ("1.20.4".to_string(), jar_old),
+            ("1.21.5".to_string(), jar_new),
+        ];
+        let (picked_fb, exact_fb) =
+            crate::assets::select_best_vanilla_jar_detailed(candidates_fb, Some(&wv_fb)).unwrap();
+        assert_eq!(picked_fb.file_name().unwrap().to_str().unwrap(), "1.21.5.jar");
+        assert!(!exact_fb);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_qc_cache_v2_detects_corrupted_mdl_and_phy() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mcgm_qc_v2_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let smd = tmp.join("chunk_0.smd");
+        let qc = tmp.join("chunk_0.qc");
+        let mdl = tmp.join("chunk_0.mdl");
+        let phy = tmp.join("chunk_0.phy");
+        std::fs::write(&smd, b"version 1\nend\n").unwrap();
+        std::fs::write(&qc, b"$body \"ref\" \"chunk_0.smd\"\n").unwrap();
+        std::fs::write(&mdl, b"IDST_VALID_MODEL_BYTES").unwrap();
+        std::fs::write(&phy, b"PHY_VALID_BYTES").unwrap();
+
+        for ext in ["vvd", "dx90.vtx"] {
+            std::fs::write(mdl.with_extension(ext), b"DATA").unwrap();
+        }
+        crate::compiler::write_qc_cache_signature(&qc, &mdl, "studio-a");
+        assert!(crate::compiler::qc_cache_signature_matches(&qc, &mdl, "studio-a"));
+
+        // Corrupt .phy with same byte length (bit flip) — v2 manifest must catch it!
+        std::fs::write(&phy, b"PHY_CORRU_BYTES").unwrap();
+        assert!(
+            !crate::compiler::qc_cache_signature_matches(&qc, &mdl, "studio-a"),
+            "v2 cache signature must detect bit-flipped .phy"
+        );
+
+        // Restore .phy, then truncate .mdl
+        std::fs::write(&phy, b"PHY_VALID_BYTES").unwrap();
+        assert!(crate::compiler::qc_cache_signature_matches(&qc, &mdl, "studio-a"));
+        std::fs::write(&mdl, b"IDST").unwrap();
+        assert!(
+            !crate::compiler::qc_cache_signature_matches(&qc, &mdl, "studio-a"),
+            "v2 cache signature must detect truncated .mdl"
+        );
+
+        // Corrupt .mcgm_hash file itself — must return false cleanly
+        std::fs::write(mdl.with_extension("mcgm_hash"), b"v2\ngarbage_not_kv").unwrap();
+        assert!(!crate::compiler::qc_cache_signature_matches(&qc, &mdl, "studio-a"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_vtf_cache_v2_detects_corrupted_vtf_and_deduplicates_identical_pngs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mcgm_vtf_dedup_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let work_dir = tmp.join("work");
+        let addon_dir = tmp.join("addon");
+        let game_dir = tmp.join("game");
+        let sky_dir = work_dir.join("sky");
+        std::fs::create_dir_all(&sky_dir).unwrap();
+        std::fs::create_dir_all(&addon_dir).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        let mock_vtfcmd = tmp.join("mock_vtfcmd.cmd");
+        std::fs::write(
+            &mock_vtfcmd,
+            "@echo off\r\n\
+            set \"IN=\"\r\n\
+            set \"OUT=\"\r\n\
+            :parse\r\n\
+            if \"%~1\"==\"\" goto done\r\n\
+            if /I \"%~1\"==\"-file\" ( set \"IN=%~2\" & shift & shift & goto parse )\r\n\
+            if /I \"%~1\"==\"-output\" ( set \"OUT=%~2\" & shift & shift & goto parse )\r\n\
+            shift & goto parse\r\n\
+            :done\r\n\
+            for %%F in (\"%IN%\") do (\r\n\
+                > \"%OUT%\\%%~nF.vtf\" echo VTF_DATA_%%~nF\r\n\
+                > \"%OUT%\\%%~nF.called\" echo 1\r\n\
+            )\r\n\
+            exit /b 0\r\n",
+        )
+        .unwrap();
+
+        let atlas_png = work_dir.join("atlas.png");
+        let sign_png = work_dir.join("sign.png");
+        let sky_ft = sky_dir.join("skyft.png");
+        let sky_bk = sky_dir.join("skybk.png");
+        let sky_up = sky_dir.join("skyup.png");
+        std::fs::write(&atlas_png, b"ATLAS_PNG_BYTES").unwrap();
+        std::fs::write(&sign_png, b"SIGN_PNG_BYTES").unwrap();
+        // Identical skybox side faces -> must invoke VTFCmd ONCE and deduplicate the copy.
+        std::fs::write(&sky_ft, b"IDENTICAL_SKY_SIDE_PNG").unwrap();
+        std::fs::write(&sky_bk, b"IDENTICAL_SKY_SIDE_PNG").unwrap();
+        std::fs::write(&sky_up, b"UNIQUE_SKY_UP_PNG").unwrap();
+
+        let tools = crate::compiler::ToolPaths {
+            studiomdl: std::path::PathBuf::new(),
+            vtfcmd: mock_vtfcmd,
+            vbsp: std::path::PathBuf::new(),
+            vvis: std::path::PathBuf::new(),
+            vrad: std::path::PathBuf::new(),
+            gmad: None,
+            game_dir,
+            vanilla_jar: None,
+            hammer: None,
+            world_path: None,
+            scale_factor: 39.37,
+            max_convex_pieces: 2048,
+        };
+        let doors = HashMap::new();
+        let sky_pngs = vec![
+            ("skyft".to_string(), sky_ft.clone()),
+            ("skybk".to_string(), sky_bk.clone()),
+            ("skyup".to_string(), sky_up.clone()),
+        ];
+
+        let stats1 = crate::compiler::compile_materials_with_options_ex(
+            &tools,
+            "mcgm/test",
+            &atlas_png,
+            None,
+            &sign_png,
+            &doors,
+            &sky_pngs,
+            &addon_dir,
+            false,
+            true,
+            1.0,
+            crate::atlas::FoliageQuality::Fancy,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats1.process_spawns, 4, "atlas + sign + 1 sky side + skyup = 4 spawns");
+        assert_eq!(stats1.dedup_hits, 1, "second identical sky side must be deduplicated");
+        assert!(work_dir.join("vtf_stage/skybox/skybk.vtf").is_file());
+
+        // Corrupt cached skybk.vtf with same length -> second run must detect and restore from cache/rebuild
+        let orig_bk = std::fs::read(work_dir.join("vtf_stage/skybox/skybk.vtf")).unwrap();
+        let mut corrupt_bk = orig_bk.clone();
+        corrupt_bk[0] ^= 0xFF;
+        std::fs::write(work_dir.join("vtf_stage/skybox/skybk.vtf"), &corrupt_bk).unwrap();
+
+        let stats2 = crate::compiler::compile_materials_with_options_ex(
+            &tools,
+            "mcgm/test",
+            &atlas_png,
+            None,
+            &sign_png,
+            &doors,
+            &sky_pngs,
+            &addon_dir,
+            false,
+            true,
+            1.0,
+            crate::atlas::FoliageQuality::Fancy,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats2.process_spawns, 1, "corrupted skybk.vtf with stale .src_hash must rebuild via VTFCmd");
+        let rebuilt_bk = std::fs::read(work_dir.join("vtf_stage/skybox/skybk.vtf")).unwrap();
+        assert_eq!(rebuilt_bk, b"VTF_DATA_skybk\r\n");
+
+        // Delete local skybk.vtf + .src_hash -> third run restores cleanly from .vtf_cache without spawning VTFCmd
+        let _ = std::fs::remove_file(work_dir.join("vtf_stage/skybox/skybk.vtf"));
+        let _ = std::fs::remove_file(work_dir.join("vtf_stage/skybox/skybk.vtf.src_hash"));
+        let stats3 = crate::compiler::compile_materials_with_options_ex(
+            &tools,
+            "mcgm/test",
+            &atlas_png,
+            None,
+            &sign_png,
+            &doors,
+            &sky_pngs,
+            &addon_dir,
+            false,
+            true,
+            1.0,
+            crate::atlas::FoliageQuality::Fancy,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats3.process_spawns, 0, "missing skybk.vtf should restore from .vtf_cache");
+        assert_eq!(std::fs::read(work_dir.join("vtf_stage/skybox/skybk.vtf")).unwrap(), rebuilt_bk);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn model_cache_requires_complete_manifest_and_matching_compiler() {
+        let dir = tempfile::tempdir().unwrap();
+        let qc = dir.path().join("chunk.qc");
+        let mdl = qc.with_extension("mdl");
+        let sig = qc.with_extension("mcgm_hash");
+        std::fs::write(&qc, "$body \"ref\" \"chunk.smd\"").unwrap();
+        for ext in ["smd", "mdl", "dx90.vtx", "vvd", "phy"] {
+            std::fs::write(qc.with_extension(ext), b"data").unwrap();
+        }
+        write_qc_cache_signature(&qc, &mdl, "A");
+        let good = std::fs::read_to_string(&sig).unwrap();
+        assert!(qc_cache_signature_matches(&qc, &mdl, "A"));
+        assert!(!qc_cache_signature_matches(&qc, &mdl, "B"));
+        for bad in [good.lines().take(2).collect::<Vec<_>>().join("\n"),
+                    good.split("phy=").next().unwrap().to_owned(),
+                    format!("{good}{}", good.lines().last().unwrap()),
+                    format!("{good}unknown=4:none\n")] {
+            std::fs::write(&sig, bad).unwrap();
+            assert!(!qc_cache_signature_matches(&qc, &mdl, "A"));
+        }
+        std::fs::write(&sig, good).unwrap();
+        std::fs::remove_file(qc.with_extension("vvd")).unwrap();
+        write_qc_cache_signature(&qc, &mdl, "A");
+        assert!(!qc_cache_signature_matches(&qc, &mdl, "A"));
+    }
+
+    #[test]
+    fn prune_nested_water_and_content_cache_including_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        for sub in ["water/vtf_water", "vtf_stage/.vtf_cache"] {
+            let path = tmp.path().join(sub);
+            std::fs::create_dir_all(&path).unwrap();
+            for name in ["file.vtf", "file.meta", "file.vtf.src_hash"] {
+                std::fs::write(path.join(name), b"abcd").unwrap();
+            }
+        }
+        let stats = crate::compiler::enforce_cache_size_limit(tmp.path(), 0, &Default::default());
+        assert_eq!(stats.total_bytes_before, 24);
+        assert_eq!(stats.total_bytes_after, 0);
+        assert_eq!(stats.evicted_files, 6);
+    }
+
+    #[test]
+    fn test_enforce_cache_size_limit_evicts_oldest_and_protects_active() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mcgm_cache_lru_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vtf_stage = tmp.join("vtf_stage");
+        std::fs::create_dir_all(&vtf_stage).unwrap();
+
+        let f_old = vtf_stage.join("old.vtf");
+        let f_new = vtf_stage.join("new.vtf");
+        let f_active = vtf_stage.join("active.vtf");
+        std::fs::write(&f_old, vec![1u8; 4096]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&f_new, vec![2u8; 4096]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&f_active, vec![3u8; 4096]).unwrap();
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(f_active.clone());
+
+        let stats = crate::compiler::enforce_cache_size_limit(&tmp, 8192, &protected);
+        assert_eq!(stats.evicted_files, 1);
+        assert!(!f_old.exists(), "oldest unprotected file must be evicted first");
+        assert!(f_new.exists(), "newer file within limit must remain");
+        assert!(f_active.exists(), "protected active file must remain");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_stage6_cancellation_stops_studiomdl_and_restores_staged_models() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mcgm_stage6_cancel_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let addon_dir = tmp.join("addon");
+        let game_dir = tmp.join("game");
+        let smd_dir = tmp.join("work/smd");
+        let game_mdl_dir = game_dir.join("models/custom_mc/gm_cancel");
+        std::fs::create_dir_all(&addon_dir).unwrap();
+        std::fs::create_dir_all(&game_mdl_dir).unwrap();
+        std::fs::create_dir_all(&smd_dir).unwrap();
+
+        let orig_mdl = game_mdl_dir.join("chunk_0_0.mdl");
+        std::fs::write(&orig_mdl, b"ORIG_BEFORE_CANCEL").unwrap();
+
+        let qc = smd_dir.join("chunk_0_0.qc");
+        std::fs::write(&qc, b"$modelname \"custom_mc/gm_cancel/chunk_0_0.mdl\"\n").unwrap();
+
+        let mock_studiomdl = tmp.join("mock_slow_studiomdl.cmd");
+        std::fs::write(
+            &mock_studiomdl,
+            "@echo off\r\nping -n 10 127.0.0.1 >nul\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+
+        let tools = crate::compiler::ToolPaths {
+            studiomdl: mock_studiomdl,
+            vtfcmd: std::path::PathBuf::new(),
+            vbsp: std::path::PathBuf::new(),
+            vvis: std::path::PathBuf::new(),
+            vrad: std::path::PathBuf::new(),
+            gmad: None,
+            game_dir: game_dir.clone(),
+            vanilla_jar: None,
+            hammer: None,
+            world_path: None,
+            scale_factor: 39.37,
+            max_convex_pieces: 2048,
+        };
+        let mut chunks = vec![crate::smd_writer::CompiledChunkArtifact {
+            chunk_name: "chunk_0_0".to_string(),
+            origin_source: [0.0, 0.0, 0.0],
+            qc_path: qc,
+            model_rel_path: "models/custom_mc/gm_cancel/chunk_0_0.mdl".to_string(),
+            translucent_qc_path: None,
+            translucent_model_rel_path: None,
+            foliage_qc_path: None,
+            foliage_model_rel_path: None,
+            extra_collision_models: Vec::new(),
+            extra_collision_boxes: Vec::new(),
+            primary_collision_boxes: Vec::new(),
+            overflow_boxes: Vec::new(),
+            fallback_vmf_brushes: false,
+        }];
+
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            cancel_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        let t0 = std::time::Instant::now();
+        let res = crate::compiler::compile_chunk_models_cached_weighted_ex(
+            &tools,
+            &mut chunks,
+            &addon_dir,
+            false,
+            1,
+            false,
+            Some(&cancel),
+            |_, _, _, _, _, _, _| {},
+        );
+        let dt = t0.elapsed().as_secs_f64();
+        assert!(res.is_err(), "cancelled Stage 6 must return Err");
+        assert!(dt < 5.0, "cancellation should stop slow StudioMDL promptly, took {:.2}s", dt);
+        assert_eq!(
+            std::fs::read(&orig_mdl).unwrap(),
+            b"ORIG_BEFORE_CANCEL",
+            "pre-existing model must be restored after mid-Stage-6 cancellation"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

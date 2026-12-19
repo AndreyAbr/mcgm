@@ -434,6 +434,10 @@ fn decode_chunk_top_surface(
             continue;
         }
         let is_padded = data.len() == 4096usize.div_ceil(per_long);
+        let pal_lut: Vec<(bool, [u8; 3])> = palette
+            .iter()
+            .map(|e| (is_map_transparent_air(&e.name), block_surface_rgb(&e.name)))
+            .collect();
 
         let top_ly = max_allowed_y.saturating_sub(sec_base_y).clamp(0, 15) as usize;
         for ly in (0..=top_ly).rev() {
@@ -469,9 +473,9 @@ fn decode_chunk_top_surface(
                         }
                         val as usize
                     };
-                    if let Some(entry) = palette.get(pal_idx) {
-                        if !is_map_transparent_air(&entry.name) {
-                            cols[col_idx] = (block_surface_rgb(&entry.name), y_world);
+                    if let Some(&(is_air, rgb)) = pal_lut.get(pal_idx) {
+                        if !is_air {
+                            cols[col_idx] = (rgb, y_world);
                             filled[col_idx] = true;
                             remaining -= 1;
                         }

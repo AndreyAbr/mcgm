@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct LightingPreset {
     pub sky_name: &'static str,
@@ -15,9 +14,6 @@ pub struct LightingPreset {
     pub sun_light: &'static str,
     pub sun_ambient: &'static str,
     pub min_light: &'static str,
-    pub fog_color: &'static str,
-    pub fog_start: &'static str,
-    pub fog_end: &'static str,
     pub prop_disableselfshadowing: &'static str,
     pub ambient_fill: bool,
     pub ambient_fill_light: &'static str,
@@ -32,9 +28,6 @@ pub fn get_lighting_preset(style: &str) -> LightingPreset {
             sun_light: "255 242 210 270",
             sun_ambient: "135 160 195 85",
             min_light: "0.0",
-            fog_color: "174 194 214",
-            fog_start: "4500",
-            fog_end: "8500",
             prop_disableselfshadowing: "0",
             ambient_fill: false,
             ambient_fill_light: "0 0 0 0",
@@ -46,9 +39,6 @@ pub fn get_lighting_preset(style: &str) -> LightingPreset {
             sun_light: "255 252 242 240",
             sun_ambient: "215 228 248 135",
             min_light: "0.06",
-            fog_color: "200 224 255",
-            fog_start: "4500",
-            fog_end: "8500",
             prop_disableselfshadowing: "1",
             ambient_fill: true,
             ambient_fill_light: "200 210 230 40",
@@ -60,9 +50,6 @@ pub fn get_lighting_preset(style: &str) -> LightingPreset {
             sun_light: "100 130 180 140",
             sun_ambient: "40 50 80 60",
             min_light: "0.04",
-            fog_color: "13 21 44",
-            fog_start: "3000",
-            fog_end: "6500",
             prop_disableselfshadowing: "1",
             ambient_fill: true,
             ambient_fill_light: "60 70 100 20",
@@ -74,9 +61,6 @@ pub fn get_lighting_preset(style: &str) -> LightingPreset {
             sun_light: "180 70 40 90",
             sun_ambient: "95 32 24 120",
             min_light: "0.08",
-            fog_color: "72 16 12",
-            fog_start: "1200",
-            fog_end: "4200",
             prop_disableselfshadowing: "1",
             ambient_fill: true,
             ambient_fill_light: "110 42 28 80",
@@ -88,9 +72,6 @@ pub fn get_lighting_preset(style: &str) -> LightingPreset {
             sun_light: "145 120 190 110",
             sun_ambient: "70 55 105 95",
             min_light: "0.06",
-            fog_color: "20 10 34",
-            fog_start: "2000",
-            fog_end: "5500",
             prop_disableselfshadowing: "1",
             ambient_fill: true,
             ambient_fill_light: "80 65 115 65",
@@ -102,9 +83,6 @@ pub fn get_lighting_preset(style: &str) -> LightingPreset {
             sun_light: "255 248 232 210",
             sun_ambient: "190 212 242 95",
             min_light: "0.02",
-            fog_color: "188 214 255",
-            fog_start: "4500",
-            fog_end: "8500",
             prop_disableselfshadowing: "0",
             ambient_fill: true,
             ambient_fill_light: "195 210 230 35",
@@ -444,21 +422,7 @@ pub fn build_vmf(params: &VmfBuildParams<'_>) -> Result<(), String> {
 
 #[cfg(test)]
 pub fn build_vmf_checked(params: &VmfBuildParams<'_>) -> Result<Vec<String>, String> {
-    build_vmf_checked_with_spawn_angles(params, 0.0, 90.0)
-}
-
-#[allow(dead_code)]
-pub fn build_vmf_checked_with_spawn_angles(
-    params: &VmfBuildParams<'_>,
-    spawn_pitch: f32,
-    spawn_yaw: f32,
-) -> Result<Vec<String>, String> {
-    build_vmf_checked_with_options(
-        params,
-        spawn_pitch,
-        spawn_yaw,
-        &VmfAtmosphereOptions::default(),
-    )
+    build_vmf_checked_with_options(params, 0.0, 90.0, &VmfAtmosphereOptions::default())
 }
 
 pub fn build_vmf_checked_with_options(
@@ -474,7 +438,6 @@ pub fn build_vmf_checked_with_options(
     };
     let s_ratio = eff_scale / 39.37;
     let preset = get_lighting_preset(params.lighting_style);
-    let _pal = palette_for_style(params.lighting_style);
     let clean_cat = params.category.trim_matches(|c| c == '/' || c == '\\');
 
     let margin = 800.0;
@@ -947,7 +910,9 @@ viewsettings
         Ok(())
     };
 
-    let clean_cat = params.category.trim_matches(|c| c == '/' || c == '\\');
+    let col_mats: [String; crate::collision::SurfaceProp::ALL.len()] = std::array::from_fn(|i| {
+        format!("{}/col_{}", clean_cat, crate::collision::SurfaceProp::ALL[i].as_source_str())
+    });
     if params.force_vmf_brushes || params.chunks.is_empty() {
         let mut sorted_boxes: Vec<&CollisionBox> = params.all_solid_boxes.iter().collect();
         if sorted_boxes.len() > max_collision_brushes {
@@ -998,7 +963,7 @@ viewsettings
                 batch_count = 0;
                 for cb in &ch.overflow_boxes {
                     if let Some(c) = clamp_box_coords(cb.box_coords, sky_inner_clamp, 0.5) {
-                        let col_mat = format!("{}/col_{}", clean_cat, cb.surface_prop.as_source_str());
+                        let col_mat = col_mats[cb.surface_prop as usize].as_str();
                         write_box_brush(
                             &mut solid_buf,
                             next_brush(),
@@ -1008,7 +973,7 @@ viewsettings
                             c[3],
                             c[4],
                             c[5],
-                            &[col_mat.as_str(); 6],
+                            &[col_mat; 6],
                             &mut side_id,
                             Some(2),
                             "255 0 255",
@@ -1054,7 +1019,7 @@ viewsettings
                     cur_chunk = Some(c_idx);
                 }
                 if let Some(c) = clamp_box_coords(cb.box_coords, sky_inner_clamp, 0.5) {
-                    let col_mat = format!("{}/col_{}", clean_cat, cb.surface_prop.as_source_str());
+                    let col_mat = col_mats[cb.surface_prop as usize].as_str();
                     write_box_brush(
                         &mut solid_buf,
                         next_brush(),
@@ -1064,7 +1029,7 @@ viewsettings
                         c[3],
                         c[4],
                         c[5],
-                        &[col_mat.as_str(); 6],
+                        &[col_mat; 6],
                         &mut side_id,
                         Some(2),
                         "255 0 255",
@@ -1967,62 +1932,6 @@ fn write_box_brush_with_uv<W: Write>(
 
     validator.record_solid(6);
     writeln!(out, "\tsolid\n\t{{\n\t\t\"id\" \"{}\"", brush_id)?;
-    let uv_axes: [(String, String); 6] = match uv_mode {
-        BrushUvMode::LocalTile(uv_scale) => {
-            let s = if uv_scale > 0.0 { uv_scale } else { 39.37 / 16.0 };
-            let u_xp = (-x_min / s).rem_euclid(16.0);
-            let u_xn = (x_max / s).rem_euclid(16.0);
-            let u_yp = (-y_min / s).rem_euclid(16.0);
-            let u_yn = (y_max / s).rem_euclid(16.0);
-            let v_cap = (y_max / s).rem_euclid(16.0);
-            let v_side = (z_max / s).rem_euclid(16.0);
-            [
-                (
-                    format!("[1 0 0 {:.6}] {:.6}", u_xp, s),
-                    format!("[0 -1 0 {:.6}] {:.6}", v_cap, s),
-                ),
-                (
-                    format!("[1 0 0 {:.6}] {:.6}", u_xp, s),
-                    format!("[0 -1 0 {:.6}] {:.6}", v_cap, s),
-                ),
-                (
-                    format!("[1 0 0 {:.6}] {:.6}", u_xp, s),
-                    format!("[0 0 -1 {:.6}] {:.6}", v_side, s),
-                ),
-                (
-                    format!("[-1 0 0 {:.6}] {:.6}", u_xn, s),
-                    format!("[0 0 -1 {:.6}] {:.6}", v_side, s),
-                ),
-                (
-                    format!("[0 1 0 {:.6}] {:.6}", u_yp, s),
-                    format!("[0 0 -1 {:.6}] {:.6}", v_side, s),
-                ),
-                (
-                    format!("[0 -1 0 {:.6}] {:.6}", u_yn, s),
-                    format!("[0 0 -1 {:.6}] {:.6}", v_side, s),
-                ),
-            ]
-        }
-        BrushUvMode::WorldAligned(uv_scale) => {
-            let s = if uv_scale > 0.0 { uv_scale } else { 39.37 / 64.0 };
-            [
-                (format!("[1 0 0 0] {:.6}", s), format!("[0 -1 0 0] {:.6}", s)),
-                (format!("[1 0 0 0] {:.6}", s), format!("[0 -1 0 0] {:.6}", s)),
-                (format!("[1 0 0 0] {:.6}", s), format!("[0 0 -1 0] {:.6}", s)),
-                (format!("[-1 0 0 0] {:.6}", s), format!("[0 0 -1 0] {:.6}", s)),
-                (format!("[0 1 0 0] {:.6}", s), format!("[0 0 -1 0] {:.6}", s)),
-                (format!("[0 -1 0 0] {:.6}", s), format!("[0 0 -1 0] {:.6}", s)),
-            ]
-        }
-        BrushUvMode::Default => [
-            ("[1 0 0 0] 0.25".to_string(), "[0 -1 0 0] 0.25".to_string()),
-            ("[1 0 0 0] 0.25".to_string(), "[0 -1 0 0] 0.25".to_string()),
-            ("[1 0 0 0] 0.25".to_string(), "[0 0 -1 0] 0.25".to_string()),
-            ("[-1 0 0 0] 0.25".to_string(), "[0 0 -1 0] 0.25".to_string()),
-            ("[0 1 0 0] 0.25".to_string(), "[0 0 -1 0] 0.25".to_string()),
-            ("[0 -1 0 0] 0.25".to_string(), "[0 0 -1 0] 0.25".to_string()),
-        ],
-    };
     let planes: [[f64; 9]; 6] = [
         [x_min, y_max, z_max, x_max, y_max, z_max, x_max, y_min, z_max],
         [x_min, y_min, z_min, x_max, y_min, z_min, x_max, y_max, z_min],
@@ -2031,14 +1940,72 @@ fn write_box_brush_with_uv<W: Write>(
         [x_min, y_max, z_min, x_min, y_max, z_max, x_min, y_min, z_max],
         [x_max, y_min, z_min, x_max, y_min, z_max, x_max, y_max, z_max],
     ];
-    for (idx, (p, (uaxis, vaxis))) in planes.iter().zip(uv_axes.iter()).enumerate() {
-        let sid = *side_id;
-        *side_id += 1;
-        writeln!(
-            out,
-            "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2})\"\n\t\t\t\"material\" \"{}\"\n\t\t\t\"uaxis\" \"{}\"\n\t\t\t\"vaxis\" \"{}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}",
-            sid, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], face_materials[idx], uaxis, vaxis
-        )?;
+    match uv_mode {
+        BrushUvMode::LocalTile(uv_scale) => {
+            let s = if uv_scale > 0.0 { uv_scale } else { 39.37 / 16.0 };
+            let u_xp = (-x_min / s).rem_euclid(16.0);
+            let u_xn = (x_max / s).rem_euclid(16.0);
+            let u_yp = (-y_min / s).rem_euclid(16.0);
+            let u_yn = (y_max / s).rem_euclid(16.0);
+            let v_cap = (y_max / s).rem_euclid(16.0);
+            let v_side = (z_max / s).rem_euclid(16.0);
+            let axes: [(&str, f64, &str, f64); 6] = [
+                ("[1 0 0", u_xp, "[0 -1 0", v_cap),
+                ("[1 0 0", u_xp, "[0 -1 0", v_cap),
+                ("[1 0 0", u_xp, "[0 0 -1", v_side),
+                ("[-1 0 0", u_xn, "[0 0 -1", v_side),
+                ("[0 1 0", u_yp, "[0 0 -1", v_side),
+                ("[0 -1 0", u_yn, "[0 0 -1", v_side),
+            ];
+            for (idx, (p, (up, uoff, vp, voff))) in planes.iter().zip(axes.iter()).enumerate() {
+                let sid = *side_id;
+                *side_id += 1;
+                writeln!(
+                    out,
+                    "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2})\"\n\t\t\t\"material\" \"{}\"\n\t\t\t\"uaxis\" \"{} {:.6}] {:.6}\"\n\t\t\t\"vaxis\" \"{} {:.6}] {:.6}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}",
+                    sid, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], face_materials[idx], up, uoff, s, vp, voff, s
+                )?;
+            }
+        }
+        BrushUvMode::WorldAligned(uv_scale) => {
+            let s = if uv_scale > 0.0 { uv_scale } else { 39.37 / 64.0 };
+            const WA_AXES: [(&str, &str); 6] = [
+                ("[1 0 0 0]", "[0 -1 0 0]"),
+                ("[1 0 0 0]", "[0 -1 0 0]"),
+                ("[1 0 0 0]", "[0 0 -1 0]"),
+                ("[-1 0 0 0]", "[0 0 -1 0]"),
+                ("[0 1 0 0]", "[0 0 -1 0]"),
+                ("[0 -1 0 0]", "[0 0 -1 0]"),
+            ];
+            for (idx, (p, (up, vp))) in planes.iter().zip(WA_AXES.iter()).enumerate() {
+                let sid = *side_id;
+                *side_id += 1;
+                writeln!(
+                    out,
+                    "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2})\"\n\t\t\t\"material\" \"{}\"\n\t\t\t\"uaxis\" \"{} {:.6}\"\n\t\t\t\"vaxis\" \"{} {:.6}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}",
+                    sid, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], face_materials[idx], up, s, vp, s
+                )?;
+            }
+        }
+        BrushUvMode::Default => {
+            const DEF_AXES: [(&str, &str); 6] = [
+                ("[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"),
+                ("[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"),
+                ("[1 0 0 0] 0.25", "[0 0 -1 0] 0.25"),
+                ("[-1 0 0 0] 0.25", "[0 0 -1 0] 0.25"),
+                ("[0 1 0 0] 0.25", "[0 0 -1 0] 0.25"),
+                ("[0 -1 0 0] 0.25", "[0 0 -1 0] 0.25"),
+            ];
+            for (idx, (p, (uaxis, vaxis))) in planes.iter().zip(DEF_AXES.iter()).enumerate() {
+                let sid = *side_id;
+                *side_id += 1;
+                writeln!(
+                    out,
+                    "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2})\"\n\t\t\t\"material\" \"{}\"\n\t\t\t\"uaxis\" \"{}\"\n\t\t\t\"vaxis\" \"{}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}",
+                    sid, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], face_materials[idx], uaxis, vaxis
+                )?;
+            }
+        }
     }
     if let Some(vg) = visgroup_id {
         writeln!(
@@ -2458,6 +2425,13 @@ fn resolve_spawn_points(
             (56.0, -56.0),
             (-56.0, -56.0),
         ];
+        let pad_boxes: Vec<&CollisionBox> = solids
+            .iter()
+            .filter(|b| {
+                let c = b.box_coords;
+                c[3] >= base_x - 96.0 && c[0] <= base_x + 96.0 && c[4] >= base_y - 96.0 && c[1] <= base_y + 96.0
+            })
+            .collect();
         for (ox, oy) in pad_offsets {
             if accepted.len() >= min_spawns {
                 break;
@@ -2468,8 +2442,8 @@ fn resolve_spawn_points(
                 continue;
             }
             let cand_z = clamp_z(base_z);
-            if !all_solid_refs.is_empty()
-                && is_hull_blocked(qx, qy, cand_z + 1.0, hull_half, hull_height, &all_solid_refs)
+            if !pad_boxes.is_empty()
+                && is_hull_blocked(qx, qy, cand_z + 1.0, hull_half, hull_height, &pad_boxes)
             {
                 continue;
             }
@@ -2586,12 +2560,7 @@ fn compute_ambient_cavity_lights(
             let merged_roof = merge_z_intervals(col_roofs);
             let roof_top = merged_roof.last().unwrap().1;
 
-            let col_floors = &floor_grid[cell_idx];
-            let merged_floor = if col_floors.is_empty() {
-                merged_roof.clone()
-            } else {
-                merge_z_intervals(col_floors)
-            };
+            let merged_floor = merge_z_intervals(&floor_grid[cell_idx]);
             let floor_bottom = merged_floor[0].0;
 
             for &gz in &z_pts {

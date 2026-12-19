@@ -113,7 +113,7 @@
 
 Установка:
 1. Установите Minecraft `1.20.1` с Fabric Loader (`>=0.14.21`), Fabric API и Java 17+.
-2. Скачайте `mcgm-bridge-1.0.0.jar` из [Releases](https://github.com/AndreyAbr/mcgm/releases) (или соберите через `minecraft_mod\build.ps1`).
+2. Скачайте `mcgm-bridge-1.1.0.jar` из [Releases](https://github.com/AndreyAbr/mcgm/releases) (или соберите через `minecraft_mod\build.ps1`).
 3. Удалите прежнюю версию mcgm-bridge из папки модов и скопируйте новый файл в папку `mods/` вашего клиента (`%APPDATA%\.minecraft\mods\` или в `mods/` нужного инстанса Prism Launcher / MultiMC).
 4. После запуска нажмите `M` и при необходимости укажите путь к `mcgm.exe`.
 

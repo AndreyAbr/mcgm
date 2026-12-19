@@ -196,36 +196,6 @@ pub fn generate_map_atmosphere_lua_full(cfg: &MapAtmosphereLuaConfig<'_>) -> Str
     )
 }
 
-#[allow(dead_code)]
-pub fn generate_map_atmosphere_lua(
-    map_name: &str,
-    enabled: bool,
-    fog_color: [u8; 3],
-    fog_start: i32,
-    fog_end: i32,
-    fog_max_density: f32,
-    farz: i32,
-) -> String {
-    generate_map_atmosphere_lua_full(&MapAtmosphereLuaConfig {
-        map_name,
-        enabled,
-        fog_color,
-        fog_start,
-        fog_end,
-        fog_max_density,
-        farz,
-        lighting_style: "minecraft",
-        skyname: "mc_sky3_minecraft",
-        sky_zenith: [120, 167, 255],
-        sky_horizon: [188, 214, 255],
-        view_distance_blocks: 192,
-        cloud_fade_end: (fog_end as f64 * 0.95).max(1600.0),
-        foliage_fade_min: 2520,
-        foliage_fade_max: 3780,
-        sky_roof: None,
-    })
-}
-
 pub fn install_atmosphere_files_full(
     dest_lua_dirs: &[&Path],
     cfg: &MapAtmosphereLuaConfig<'_>,
@@ -256,43 +226,8 @@ pub fn install_atmosphere_files_full(
     Ok(())
 }
 
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-pub fn install_atmosphere_files(
-    map_name: &str,
-    dest_lua_dirs: &[&Path],
-    enabled: bool,
-    fog_color: [u8; 3],
-    fog_start: i32,
-    fog_end: i32,
-    fog_max_density: f32,
-    farz: i32,
-) -> Result<(), String> {
-    install_atmosphere_files_full(
-        dest_lua_dirs,
-        &MapAtmosphereLuaConfig {
-            map_name,
-            enabled,
-            fog_color,
-            fog_start,
-            fog_end,
-            fog_max_density,
-            farz,
-            lighting_style: "minecraft",
-            skyname: "mc_sky3_minecraft",
-            sky_zenith: [120, 167, 255],
-            sky_horizon: [188, 214, 255],
-            view_distance_blocks: 192,
-            cloud_fade_end: (fog_end as f64 * 0.95).max(1600.0),
-            foliage_fade_min: 2520,
-            foliage_fade_max: 3780,
-            sky_roof: None,
-        },
-    )
-}
-
 /// Generates `lua/mcgm_clouds/<map>.lua` configuring volumetric 3D pixel clouds for this map.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn generate_map_clouds_lua(
     map_name: &str,
     scale_factor: f64,
@@ -375,7 +310,7 @@ pub fn generate_map_clouds_lua_with_atmosphere(
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn install_cloud_files(
     map_name: &str,
     dest_lua_dirs: &[&Path],

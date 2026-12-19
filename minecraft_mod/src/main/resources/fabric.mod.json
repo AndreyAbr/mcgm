@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "mcgm-bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "name": "mcgm-bridge",
   "description": "Ingame Minecraft to Garry's Mod export tool bridge with selection and export controls",
   "authors": [

@@ -9,7 +9,6 @@ import net.minecraft.client.render.VertexConsumerProvider;
 import net.minecraft.client.render.WorldRenderer;
 import net.minecraft.client.render.debug.DebugRenderer;
 import net.minecraft.client.util.math.MatrixStack;
-import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Vec3d;
 
 /**
@@ -23,17 +22,9 @@ public class BoundingBoxRenderer {
     }
 
     private static void render(WorldRenderContext context) {
-        SelectionManager sm = SelectionManager.getInstance();
-        if (!sm.hasSelection()) {
-            return;
-        }
-        if (context.world() != null && !sm.matchesDimension(context.world().getRegistryKey())) {
-            return;
-        }
-
-        BlockPos min = sm.getMinPos();
-        BlockPos max = sm.getMaxPos();
-        if (min == null || max == null) {
+        SelectionManager.SelectionSnapshot snap = SelectionManager.getInstance()
+            .getRenderSnapshot(context.world() != null ? context.world().getRegistryKey() : null);
+        if (snap == null) {
             return;
         }
 
@@ -44,12 +35,12 @@ public class BoundingBoxRenderer {
         Vec3d camPos = camera.getPos();
 
         // Exact block bounds: from min to max + 1.0 block
-        double minX = Math.min(min.getX(), max.getX());
-        double minY = Math.min(min.getY(), max.getY());
-        double minZ = Math.min(min.getZ(), max.getZ());
-        double maxX = Math.max(min.getX(), max.getX()) + 1.0;
-        double maxY = Math.max(min.getY(), max.getY()) + 1.0;
-        double maxZ = Math.max(min.getZ(), max.getZ()) + 1.0;
+        double minX = snap.minX();
+        double minY = snap.minY();
+        double minZ = snap.minZ();
+        double maxX = snap.maxX() + 1.0;
+        double maxY = snap.maxY() + 1.0;
+        double maxZ = snap.maxZ() + 1.0;
 
         // Camera-relative bounding box coordinates
         double x1 = minX - camPos.x;
@@ -67,7 +58,7 @@ public class BoundingBoxRenderer {
 
         matrices.push();
 
-        boolean hasBoth = (sm.getPos1() != null && sm.getPos2() != null);
+        boolean hasBoth = snap.hasBoth();
 
         // 1. Semi-transparent filled faces
         VertexConsumer fillConsumer = consumers.getBuffer(RenderLayer.getDebugFilledBox());
@@ -87,7 +78,7 @@ public class BoundingBoxRenderer {
         }
 
         // 3. Floating dimension text above center of selection box
-        String dimText = sm.getDimText();
+        String dimText = snap.dimText();
 
         double centerX = (minX + maxX) / 2.0;
         double topY = maxY + 0.4;

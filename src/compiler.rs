@@ -36,6 +36,7 @@ enum VtfMode {
     SignBgra8888,
     Dxt5NoMip,
     CloudFadeMask,
+    Animated,
 }
 
 impl VtfMode {
@@ -47,17 +48,307 @@ impl VtfMode {
             Self::SignBgra8888 => "sign_bgra8888",
             Self::Dxt5NoMip => "dxt5_nomip",
             Self::CloudFadeMask => "cloud_fade_mask",
+            Self::Animated => "animated",
         }
     }
 }
 
-fn format_vtf_cache_signature(png_hash: &str, mode: VtfMode) -> String {
+#[derive(Debug, Clone, Default)]
+pub struct VtfCompileStats {
+    pub wall_secs: f64,
+    pub process_spawns: usize,
+    pub cache_hits: usize,
+    pub dedup_hits: usize,
+    pub copy_ops: usize,
+    pub bytes_written: u64,
+    pub total_tool_wall_secs: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StudioMdlCompileStats {
+    pub wall_secs: f64,
+    pub total_models: usize,
+    pub compiled_models: usize,
+    pub cache_hits: usize,
+    pub process_spawns: usize,
+    pub workers_used: usize,
+    pub max_single_model_secs: f64,
+    pub slowest_model_name: String,
+    pub copy_sync_secs: f64,
+    pub sum_model_wall_secs: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CachePruneStats {
+    pub total_bytes_before: u64,
+    pub total_bytes_after: u64,
+    pub evicted_files: usize,
+    pub evicted_bytes: u64,
+}
+
+const DEFAULT_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+pub fn resolve_cache_max_bytes() -> u64 {
+    match std::env::var("MCGM_CACHE_MAX_MB") {
+        Ok(s) => match s.trim().parse::<u64>() {
+            Ok(0) => u64::MAX,
+            Ok(mb) => mb.saturating_mul(1024 * 1024),
+            Err(_) => DEFAULT_CACHE_MAX_BYTES,
+        },
+        Err(_) => DEFAULT_CACHE_MAX_BYTES,
+    }
+}
+
+fn vtf_input_key(png: &Path, tool: &str) -> String {
+    compute_file_fnv1a_hex(png).map(|h| format!("{tool}-{h}")).unwrap_or_default()
+}
+
+fn format_vtf_cache_signature_v2(png_hash: &str, mode: VtfMode, vtf_len: u64, vtf_hash: &str) -> String {
     format!(
-        "v{}:m{}:{}",
+        "v2|{}|{}|{}|{}|{}",
         crate::atlas::VTF_CONVERSION_VERSION,
         mode.cache_tag(),
-        png_hash
+        png_hash,
+        vtf_len,
+        vtf_hash
     )
+}
+
+fn verify_vtf_cache_signature(saved: &str, png_hash: &str, mode: VtfMode, vtf_path: &Path, vtf_len: u64) -> bool {
+    let trimmed = saved.trim();
+    if let Some(rest) = trimmed.strip_prefix("v2|") {
+        let mut parts = rest.split('|');
+        let (Some(ver), Some(mtag), Some(s_png), Some(s_len), Some(s_vtf), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return false;
+        };
+        if ver != crate::atlas::VTF_CONVERSION_VERSION.to_string()
+            || mtag != mode.cache_tag()
+            || s_png != png_hash
+            || s_len.parse::<u64>().ok() != Some(vtf_len)
+        {
+            return false;
+        }
+        compute_file_fnv1a_hex(vtf_path).as_deref() == Some(s_vtf)
+    } else {
+        false // Rebuild legacy entries once: they lack an output checksum.
+    }
+}
+
+fn files_have_same_content(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (a.metadata(), b.metadata()) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    match (compute_file_fnv1a_hex(a), compute_file_fnv1a_hex(b)) {
+        (Some(ha), Some(hb)) => ha == hb,
+        _ => false,
+    }
+}
+
+fn copy_file_if_changed(src: &Path, dst: &Path) -> Result<bool, String> {
+    if files_have_same_content(src, dst) {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    atomic_copy_file(src, dst)?;
+    Ok(true)
+}
+
+fn write_bytes_if_changed(dst: &Path, bytes: &[u8]) -> Result<bool, String> {
+    if let Ok(existing) = std::fs::read(dst) {
+        if existing == bytes {
+            return Ok(false);
+        }
+    }
+    crate::atlas::atomic_write_bytes(dst, bytes)?;
+    Ok(true)
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> Result<u64, String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.mcgm_tmp.{}.{}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = dst.parent().unwrap_or_else(|| Path::new(".")).join(tmp_name);
+    let copied = std::fs::copy(src, &tmp_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })?;
+    crate::atlas::atomic_rename_replace(&tmp_path, dst)?;
+    Ok(copied)
+}
+
+fn stop_compiler(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_command_cancellable(
+    cmd: &mut Command,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let Some(flag) = cancel_flag else {
+        return cmd.output().map_err(|e| e.to_string());
+    };
+    if flag.load(Ordering::Relaxed) {
+        return Err("Export cancelled by user.".to_string());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        if flag.load(Ordering::Relaxed) {
+            stop_compiler(&mut child);
+            drop(out_handle);
+            drop(err_handle);
+            return Err("Export cancelled by user.".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn valid_vtf(vtf: &Path, input: &str, mode: VtfMode) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let Ok(meta) = vtf.metadata() else { return false };
+    meta.is_file() && meta.len() > 0
+        && std::fs::read_to_string(vtf.with_extension("vtf.src_hash"))
+            .is_ok_and(|saved| verify_vtf_cache_signature(&saved, input, mode, vtf, meta.len()))
+}
+
+fn write_vtf_signature_v2(vtf_path: &Path, src_png_hash: &str, mode: VtfMode) {
+    if let Ok(meta) = vtf_path.metadata() {
+        if let Some(vtf_hash) = compute_file_fnv1a_hex(vtf_path) {
+            let sig = format_vtf_cache_signature_v2(src_png_hash, mode, meta.len(), &vtf_hash);
+            let _ = crate::atlas::atomic_write_bytes(
+                &vtf_path.with_extension("vtf.src_hash"),
+                sig.as_bytes(),
+            );
+        }
+    }
+}
+
+fn try_restore_from_vtf_content_cache(
+    cache_dir: &Path,
+    src_png_hash: &str,
+    mode: VtfMode,
+    out_vtf: &Path,
+) -> bool {
+    let key = format!("{}_{}", src_png_hash, mode.cache_tag());
+    let cached_vtf = cache_dir.join(format!("{}.vtf", key));
+    let cached_meta = cache_dir.join(format!("{}.meta", key));
+    let Ok(meta) = cached_vtf.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let Ok(saved) = std::fs::read_to_string(&cached_meta) else {
+        return false;
+    };
+    if !verify_vtf_cache_signature(&saved, src_png_hash, mode, &cached_vtf, meta.len()) {
+        return false;
+    }
+    if atomic_copy_file(&cached_vtf, out_vtf).is_err() {
+        return false;
+    }
+    let _ = crate::atlas::atomic_write_bytes(
+        &out_vtf.with_extension("vtf.src_hash"),
+        saved.trim().as_bytes(),
+    );
+    true
+}
+
+fn store_in_vtf_content_cache(
+    cache_dir: &Path,
+    src_png_hash: &str,
+    mode: VtfMode,
+    src_vtf: &Path,
+) {
+    if src_png_hash.is_empty() {
+        return;
+    }
+    let Ok(meta) = src_vtf.metadata() else {
+        return;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return;
+    }
+    let Some(vtf_hash) = compute_file_fnv1a_hex(src_vtf) else {
+        return;
+    };
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+    let key = format!("{}_{}", src_png_hash, mode.cache_tag());
+    let cached_vtf = cache_dir.join(format!("{}.vtf", key));
+    let cached_meta = cache_dir.join(format!("{}.meta", key));
+    if atomic_copy_file(src_vtf, &cached_vtf).is_ok() {
+        let sig = format_vtf_cache_signature_v2(src_png_hash, mode, meta.len(), &vtf_hash);
+        let _ = crate::atlas::atomic_write_bytes(&cached_meta, sig.as_bytes());
+    }
 }
 
 #[cfg(windows)]
@@ -298,7 +589,7 @@ pub fn detect_garrysmod() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>)
             if seen_roots.insert(k) {
                 // Source appends slash-separated QC model names to -game.
                 // Windows verbatim paths disable slash normalization.
-                gmod_roots.push(crate::instances::strip_windows_verbatim_prefix(&canon));
+                gmod_roots.push(canon);
             }
         }
     };
@@ -1159,11 +1450,13 @@ pub fn generate_vmt(
     std::fs::write(output_path, lines.join("\n") + "\n").map_err(|e| e.to_string())
 }
 
-fn convert_png_to_vtf_with_mode(
+fn convert_png_to_vtf_with_mode_cancellable(
     vtfcmd: &Path,
+    input_key: &str,
     png_path: &Path,
     out_dir: &Path,
     mode: VtfMode,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     if !vtfcmd.is_file() {
@@ -1173,11 +1466,11 @@ fn convert_png_to_vtf_with_mode(
     let out_vtf = out_dir.join(format!("{}.vtf", stem));
 
     let clean_png_path = strip_win_unc_prefix(png_path.to_path_buf());
-    let clean_out_dir = strip_win_unc_prefix(out_dir.to_path_buf());
-    let hash_path = out_vtf.with_extension("vtf.src_hash");
     let run_once = |m: VtfMode| -> Result<PathBuf, String> {
-        let _ = std::fs::remove_file(&out_vtf);
-        let _ = std::fs::remove_file(&hash_path);
+        // VTFCmd may leave a partial output on failure or cancellation.
+        let stage = tempfile::tempdir_in(out_dir).map_err(|e| e.to_string())?;
+        let clean_out_dir = strip_win_unc_prefix(stage.path().to_path_buf());
+        let pending = stage.path().join(format!("{stem}.vtf"));
         let mut cmd = Command::new(vtfcmd);
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd.arg("-file").arg(&clean_png_path);
@@ -1243,6 +1536,7 @@ fn convert_png_to_vtf_with_mode(
                     "POINTSAMPLE",
                 ]);
             }
+            VtfMode::Animated => return Err("Animated VTF uses the native writer".into()),
             VtfMode::CloudFadeMask => {
                 cmd.args([
                     "-format",
@@ -1257,11 +1551,16 @@ fn convert_png_to_vtf_with_mode(
                 ]);
             }
         }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Failed spawning VTFCmd: {}", e))?;
+        let out = run_command_cancellable(&mut cmd, cancel_flag)
+            .map_err(|e| {
+                if e.contains("cancelled") {
+                    e
+                } else {
+                    format!("Failed spawning VTFCmd: {}", e)
+                }
+            })?;
         let produced =
-            out_vtf.is_file() && out_vtf.metadata().map(|meta| meta.len() > 0).unwrap_or(false);
+            pending.is_file() && pending.metadata().is_ok_and(|meta| meta.len() > 0);
         if !produced || !out.status.success() {
             return Err(format!(
                 "VTFCmd failed for {} (code {:?}):\nSTDOUT: {}\nSTDERR: {}",
@@ -1271,16 +1570,16 @@ fn convert_png_to_vtf_with_mode(
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        if let Some(src_hash) = compute_file_fnv1a_hex(png_path) {
-            let sig = format_vtf_cache_signature(&src_hash, m);
-            let _ = crate::atlas::atomic_write_bytes(&hash_path, sig.as_bytes());
+        crate::atlas::atomic_rename_replace(&pending, &out_vtf)?;
+        if !input_key.is_empty() {
+            write_vtf_signature_v2(&out_vtf, input_key, m);
         }
         Ok(out_vtf.clone())
     };
 
     match run_once(mode) {
         Ok(p) => Ok(p),
-        Err(first_err) if mode == VtfMode::SignBgra8888 => {
+        Err(first_err) if mode == VtfMode::SignBgra8888 && !first_err.contains("cancelled") => {
             // Fallback to DXT5 if BGRA8888 fails
             run_once(VtfMode::AtlasDxt5).map_err(|fallback_err| {
                 format!("{}\nFallback DXT5 also failed:\n{}", first_err, fallback_err)
@@ -1358,6 +1657,7 @@ pub fn compile_materials_with_ao(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn compile_materials_with_options(
     tools: &ToolPaths,
@@ -1373,6 +1673,42 @@ pub fn compile_materials_with_options(
     ao_strength: f32,
     foliage_quality: crate::atlas::FoliageQuality,
 ) -> Result<(), String> {
+    compile_materials_with_options_ex(
+        tools,
+        category,
+        atlas_png,
+        leaves_atlas_png,
+        sign_atlas_png,
+        door_pngs,
+        skybox_pngs,
+        addon_dir,
+        import_to_gmod,
+        reuse_cache,
+        ao_strength,
+        foliage_quality,
+        None,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_materials_with_options_ex(
+    tools: &ToolPaths,
+    category: &str,
+    atlas_png: &Path,
+    leaves_atlas_png: Option<&Path>,
+    sign_atlas_png: &Path,
+    door_pngs: &HashMap<String, PathBuf>,
+    skybox_pngs: &[(String, PathBuf)],
+    addon_dir: &Path,
+    import_to_gmod: bool,
+    reuse_cache: bool,
+    ao_strength: f32,
+    foliage_quality: crate::atlas::FoliageQuality,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<VtfCompileStats, String> {
+    let t_start = std::time::Instant::now();
+    let mut stats = VtfCompileStats::default();
     let clean_cat = category.trim_matches(|c| c == '/' || c == '\\');
     let mut mat_dests = vec![addon_dir.join("materials")];
     if import_to_gmod && !tools.game_dir.as_os_str().is_empty() {
@@ -1381,66 +1717,126 @@ pub fn compile_materials_with_options(
 
     let tmp_vtf_dir = atlas_png.parent().unwrap_or(addon_dir).join("vtf_stage");
     let tmp_sky_dir = tmp_vtf_dir.join("skybox");
+    let vtf_cache_dir = tmp_vtf_dir.join(".vtf_cache");
     std::fs::create_dir_all(&tmp_vtf_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&tmp_sky_dir).map_err(|e| e.to_string())?;
 
-    let has_cached_vtf = |src_png: &Path, out_d: &Path, mode: VtfMode| -> bool {
-        if !reuse_cache {
-            return false;
-        }
-        let Some(stem) = src_png.file_stem().and_then(|s| s.to_str()) else {
-            return false;
-        };
-        let vtf = out_d.join(format!("{}.vtf", stem));
-        let Ok(vtf_meta) = vtf.metadata() else {
-            return false;
-        };
-        if !vtf_meta.is_file() || vtf_meta.len() == 0 {
-            return false;
-        }
-        let hash_path = vtf.with_extension("vtf.src_hash");
-        if hash_path.is_file() {
-            return std::fs::read_to_string(&hash_path)
-                .ok()
-                .zip(compute_file_fnv1a_hex(src_png))
-                .is_some_and(|(saved, cur)| saved.trim() == format_vtf_cache_signature(&cur, mode));
-        }
-        match (
-            vtf_meta.modified().ok(),
-            src_png.metadata().and_then(|m| m.modified()).ok(),
-        ) {
-            (Some(vtf_mtime), Some(png_mtime)) => vtf_mtime >= png_mtime,
-            _ => false,
-        }
-    };
-
-    // 1. Convert main atlas, optional leaves atlas, sign atlas, doors, and skybox faces in parallel
-    let mut jobs: Vec<(&Path, &Path, VtfMode)> = Vec::new();
-    if !has_cached_vtf(atlas_png, tmp_vtf_dir.as_path(), VtfMode::Dxt5NoMip) {
-        jobs.push((atlas_png, tmp_vtf_dir.as_path(), VtfMode::Dxt5NoMip));
-    }
+    // 1. Gather uncached jobs, check content-addressed cache, deduplicate identical PNGs.
+    let mut candidates: Vec<(&Path, &Path, VtfMode)> = Vec::new();
+    candidates.push((atlas_png, tmp_vtf_dir.as_path(), VtfMode::Dxt5NoMip));
     if let Some(leaves_png) = leaves_atlas_png {
-        if !has_cached_vtf(leaves_png, tmp_vtf_dir.as_path(), VtfMode::LeavesDxt5Mip) {
-            jobs.push((leaves_png, tmp_vtf_dir.as_path(), VtfMode::LeavesDxt5Mip));
-        }
+        candidates.push((leaves_png, tmp_vtf_dir.as_path(), VtfMode::LeavesDxt5Mip));
     }
-    if !has_cached_vtf(sign_atlas_png, tmp_vtf_dir.as_path(), VtfMode::SignBgra8888) {
-        jobs.push((sign_atlas_png, tmp_vtf_dir.as_path(), VtfMode::SignBgra8888));
-    }
+    candidates.push((sign_atlas_png, tmp_vtf_dir.as_path(), VtfMode::SignBgra8888));
     for p in door_pngs.values() {
-        if !has_cached_vtf(p.as_path(), tmp_vtf_dir.as_path(), VtfMode::Dxt5NoMip) {
-            jobs.push((p.as_path(), tmp_vtf_dir.as_path(), VtfMode::Dxt5NoMip));
-        }
+        candidates.push((p.as_path(), tmp_vtf_dir.as_path(), VtfMode::Dxt5NoMip));
     }
     for (_, p) in skybox_pngs {
-        if !has_cached_vtf(p.as_path(), tmp_sky_dir.as_path(), VtfMode::Skybox) {
-            jobs.push((p.as_path(), tmp_sky_dir.as_path(), VtfMode::Skybox));
+        candidates.push((p.as_path(), tmp_sky_dir.as_path(), VtfMode::Skybox));
+    }
+
+    struct VtfJob<'a> {
+        src_png: &'a Path,
+        out_dir: &'a Path,
+        mode: VtfMode,
+        src_hash: String,
+        out_vtf: PathBuf,
+    }
+
+    let mut groups: std::collections::BTreeMap<(String, u8), Vec<VtfJob<'_>>> =
+        std::collections::BTreeMap::new();
+    let mut unhashed_jobs: Vec<VtfJob<'_>> = Vec::new();
+
+    let tool_key = compute_file_fnv1a_hex(&tools.vtfcmd).ok_or("Cannot fingerprint VTFCmd")?;
+    for (src_png, out_d, mode) in candidates {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err("Export cancelled by user.".to_string());
+        }
+        let stem = src_png
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tex");
+        let out_vtf = out_d.join(format!("{}.vtf", stem));
+        let src_hash = vtf_input_key(src_png, &tool_key);
+        if reuse_cache && valid_vtf(&out_vtf, &src_hash, mode) {
+            stats.cache_hits += 1;
+            continue;
+        }
+        let local_sig_stale = out_vtf.with_extension("vtf.src_hash").is_file();
+        if reuse_cache
+            && !local_sig_stale
+            && !src_hash.is_empty()
+            && try_restore_from_vtf_content_cache(&vtf_cache_dir, &src_hash, mode, &out_vtf)
+        {
+            stats.cache_hits += 1;
+            continue;
+        }
+        let job = VtfJob {
+            src_png,
+            out_dir: out_d,
+            mode,
+            src_hash: src_hash.clone(),
+            out_vtf,
+        };
+        if !src_hash.is_empty() {
+            let mode_key = match mode {
+                VtfMode::Skybox => 0,
+                VtfMode::AtlasDxt5 => 1,
+                VtfMode::LeavesDxt5Mip => 2,
+                VtfMode::SignBgra8888 => 3,
+                VtfMode::Dxt5NoMip => 4,
+                VtfMode::CloudFadeMask => 5,
+                VtfMode::Animated => 6,
+            };
+            groups.entry((src_hash, mode_key)).or_default().push(job);
+        } else {
+            unhashed_jobs.push(job);
         }
     }
 
-    jobs.par_iter().try_for_each(|&(src_png, out_d, mode)| {
-        convert_png_to_vtf_with_mode(&tools.vtfcmd, src_png, out_d, mode).map(|_| ())
+    let spawn_count = std::sync::atomic::AtomicUsize::new(0);
+    let dedup_count = std::sync::atomic::AtomicUsize::new(0);
+    let tool_wall_ms = std::sync::atomic::AtomicU64::new(0);
+
+    let mut group_vec: Vec<Vec<VtfJob<'_>>> = groups.into_values().collect();
+    for j in unhashed_jobs {
+        group_vec.push(vec![j]);
+    }
+
+    group_vec.par_iter().try_for_each(|group| -> Result<(), String> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err("Export cancelled by user.".to_string());
+        }
+        let leader = &group[0];
+        let t_one = std::time::Instant::now();
+        let produced_vtf = convert_png_to_vtf_with_mode_cancellable(
+            &tools.vtfcmd,
+            &leader.src_hash,
+            leader.src_png,
+            leader.out_dir,
+            leader.mode,
+            cancel_flag,
+        )?;
+        tool_wall_ms.fetch_add(t_one.elapsed().as_millis() as u64, Ordering::Relaxed);
+        spawn_count.fetch_add(1, Ordering::Relaxed);
+        if !leader.src_hash.is_empty() {
+            store_in_vtf_content_cache(&vtf_cache_dir, &leader.src_hash, leader.mode, &produced_vtf);
+        }
+        for follower in &group[1..] {
+            if follower.out_vtf != produced_vtf {
+                atomic_copy_file(&produced_vtf, &follower.out_vtf)?;
+                if !follower.src_hash.is_empty() {
+                    write_vtf_signature_v2(&follower.out_vtf, &follower.src_hash, follower.mode);
+                }
+            }
+            dedup_count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     })?;
+
+    stats.process_spawns = spawn_count.load(Ordering::Relaxed);
+    stats.dedup_hits = dedup_count.load(Ordering::Relaxed);
+    stats.total_tool_wall_secs = tool_wall_ms.load(Ordering::Relaxed) as f64 / 1000.0;
 
     let atlas_stem = atlas_png
         .file_stem()
@@ -1466,9 +1862,11 @@ pub fn compile_materials_with_options(
         // Copy atlas VTF, optional leaves VTF, + sign atlas VTF into materials/models/<cat>/
         for stem in [atlas_stem, leaves_stem, sign_stem] {
             let src = tmp_vtf_dir.join(format!("{}.vtf", stem));
-            if src.is_file() {
-                std::fs::copy(&src, model_mat_dir.join(format!("{}.vtf", stem)))
-                    .map_err(|e| e.to_string())?;
+            if src.is_file()
+                && copy_file_if_changed(&src, &model_mat_dir.join(format!("{}.vtf", stem)))?
+            {
+                stats.copy_ops += 1;
+                stats.bytes_written += src.metadata().map(|m| m.len()).unwrap_or(0);
             }
         }
 
@@ -1605,9 +2003,11 @@ pub fn compile_materials_with_options(
         // sharing the single VTF in materials/models/<cat>/)
         for mat_stem in door_pngs.keys() {
             let vtf_src = tmp_vtf_dir.join(format!("{}.vtf", mat_stem));
-            if vtf_src.is_file() {
-                std::fs::copy(&vtf_src, model_mat_dir.join(format!("{}.vtf", mat_stem)))
-                    .map_err(|e| e.to_string())?;
+            if vtf_src.is_file()
+                && copy_file_if_changed(&vtf_src, &model_mat_dir.join(format!("{}.vtf", mat_stem)))?
+            {
+                stats.copy_ops += 1;
+                stats.bytes_written += vtf_src.metadata().map(|m| m.len()).unwrap_or(0);
             }
             let stem_lower = mat_stem.to_ascii_lowercase();
             let door_surface = if stem_lower.contains("iron") || stem_lower.contains("anvil") {
@@ -1651,9 +2051,11 @@ pub fn compile_materials_with_options(
         // Skybox faces
         for (sky_face_name, _) in skybox_pngs {
             let vtf_src = tmp_sky_dir.join(format!("{}.vtf", sky_face_name));
-            if vtf_src.is_file() {
-                std::fs::copy(&vtf_src, sky_mat_dir.join(format!("{}.vtf", sky_face_name)))
-                    .map_err(|e| e.to_string())?;
+            if vtf_src.is_file()
+                && copy_file_if_changed(&vtf_src, &sky_mat_dir.join(format!("{}.vtf", sky_face_name)))?
+            {
+                stats.copy_ops += 1;
+                stats.bytes_written += vtf_src.metadata().map(|m| m.len()).unwrap_or(0);
             }
             generate_vmt(
                 &sky_mat_dir.join(format!("{}.vmt", sky_face_name)),
@@ -1669,35 +2071,57 @@ pub fn compile_materials_with_options(
         }
     }
 
-    Ok(())
+    stats.wall_secs = t_start.elapsed().as_secs_f64();
+    Ok(stats)
 }
 
-pub fn compile_cloud_fade_mask(
+pub fn compile_cloud_fade_mask_ex(
     tools: &ToolPaths,
     mask_png: &Path,
     addon_dir: &Path,
     import_to_gmod: bool,
     reuse_cache: bool,
-) -> Result<(), String> {
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<VtfCompileStats, String> {
+    let t_start = std::time::Instant::now();
+    let mut stats = VtfCompileStats::default();
     let tmp_sky_dir = mask_png.parent().unwrap_or(addon_dir).join("vtf_stage").join("skybox");
+    let vtf_cache_dir = mask_png.parent().unwrap_or(addon_dir).join("vtf_stage").join(".vtf_cache");
     std::fs::create_dir_all(&tmp_sky_dir).map_err(|e| e.to_string())?;
     let stem = mask_png
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("mcgm_cloud_fade");
     let out_vtf = tmp_sky_dir.join(format!("{}.vtf", stem));
-    let hash_path = out_vtf.with_extension("vtf.src_hash");
-    let cached = reuse_cache
-        && out_vtf.is_file()
-        && out_vtf.metadata().map(|m| m.len() > 0).unwrap_or(false)
-        && std::fs::read_to_string(&hash_path)
-            .ok()
-            .zip(compute_file_fnv1a_hex(mask_png))
-            .is_some_and(|(saved, cur)| {
-                saved.trim() == format_vtf_cache_signature(&cur, VtfMode::CloudFadeMask)
-            });
-    if !cached {
-        convert_png_to_vtf_with_mode(&tools.vtfcmd, mask_png, &tmp_sky_dir, VtfMode::CloudFadeMask)?;
+    let tool_key = compute_file_fnv1a_hex(&tools.vtfcmd).ok_or("Cannot fingerprint VTFCmd")?;
+    let src_hash = vtf_input_key(mask_png, &tool_key);
+    let cached = reuse_cache && valid_vtf(&out_vtf, &src_hash, VtfMode::CloudFadeMask);
+    if cached {
+        stats.cache_hits += 1;
+    } else {
+        let local_sig_stale = out_vtf.with_extension("vtf.src_hash").is_file();
+        if reuse_cache
+            && !local_sig_stale
+            && !src_hash.is_empty()
+            && try_restore_from_vtf_content_cache(&vtf_cache_dir, &src_hash, VtfMode::CloudFadeMask, &out_vtf)
+        {
+            stats.cache_hits += 1;
+        } else {
+            let t_one = std::time::Instant::now();
+            convert_png_to_vtf_with_mode_cancellable(
+                &tools.vtfcmd,
+                &src_hash,
+                mask_png,
+                &tmp_sky_dir,
+                VtfMode::CloudFadeMask,
+                cancel_flag,
+            )?;
+            stats.total_tool_wall_secs += t_one.elapsed().as_secs_f64();
+            stats.process_spawns += 1;
+            if !src_hash.is_empty() {
+                store_in_vtf_content_cache(&vtf_cache_dir, &src_hash, VtfMode::CloudFadeMask, &out_vtf);
+            }
+        }
     }
 
     let mut mat_dests = vec![addon_dir.join("materials")];
@@ -1707,12 +2131,15 @@ pub fn compile_cloud_fade_mask(
     for base_mat_dir in mat_dests {
         let sky_dir = base_mat_dir.join("skybox");
         std::fs::create_dir_all(&sky_dir).map_err(|e| e.to_string())?;
-        if out_vtf.is_file() {
-            std::fs::copy(&out_vtf, sky_dir.join(format!("{}.vtf", stem)))
-                .map_err(|e| e.to_string())?;
+        if out_vtf.is_file()
+            && copy_file_if_changed(&out_vtf, &sky_dir.join(format!("{}.vtf", stem)))?
+        {
+            stats.copy_ops += 1;
+            stats.bytes_written += out_vtf.metadata().map(|m| m.len()).unwrap_or(0);
         }
     }
-    Ok(())
+    stats.wall_secs = t_start.elapsed().as_secs_f64();
+    Ok(stats)
 }
 fn process_water_frame(src: &image::RgbaImage, is_flow: bool, tint: [f32; 3]) -> image::RgbaImage {
     let base_side = src.width().min(src.height()).max(16);
@@ -1805,6 +2232,7 @@ pub fn export_animated_water_textures(
 /// - `materials/<cat>/mc_water.vmt` & `mc_water_beneath.vmt` (`LightmappedGeneric` + `%compilewater 1`,
 ///   avoids Source reflective water multi-height black bug while preserving native `CONTENTS_WATER` swimming)
 /// - `materials/models/<cat>/mc_water_flow.vmt` & `mc_water_still.vmt` (`VertexLitGeneric` flipbooks for waterfalls & water meshes)
+#[cfg(test)]
 pub fn compile_water_materials(
     tools: &ToolPaths,
     category: &str,
@@ -1813,17 +2241,79 @@ pub fn compile_water_materials(
     addon_dir: &Path,
     import_to_gmod: bool,
 ) -> Result<(), String> {
+    compile_water_materials_ex(
+        tools,
+        category,
+        water_still_png,
+        water_flow_png,
+        addon_dir,
+        import_to_gmod,
+        false,
+        None,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_water_materials_ex(
+    tools: &ToolPaths,
+    category: &str,
+    water_still_png: &Path,
+    water_flow_png: &Path,
+    addon_dir: &Path,
+    import_to_gmod: bool,
+    reuse_cache: bool,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<VtfCompileStats, String> {
+    let t_start = std::time::Instant::now();
+    let mut stats = VtfCompileStats::default();
     let clean_cat = category.trim_matches(|c| c == '/' || c == '\\');
     let tmp_dir = water_still_png.parent().unwrap_or(addon_dir).join("vtf_water");
+    let vtf_cache_dir = water_still_png
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(addon_dir)
+        .join("vtf_stage")
+        .join(".vtf_cache");
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
 
-    let resolve_water_vtf = |png_path: &Path| -> Result<PathBuf, String> {
+    let tool_key = compute_file_fnv1a_hex(&tools.vtfcmd).ok_or("Cannot fingerprint VTFCmd")?;
+    let mut resolve_water_vtf = |png_path: &Path| -> Result<PathBuf, String> {
         let prebuilt = png_path.with_extension("vtf");
         if prebuilt.is_file() {
-            Ok(prebuilt)
-        } else {
-            convert_png_to_vtf_with_mode(&tools.vtfcmd, png_path, &tmp_dir, VtfMode::AtlasDxt5)
+            return Ok(prebuilt);
         }
+        let stem = png_path.file_stem().and_then(|s| s.to_str()).unwrap_or("tex");
+        let out_vtf = tmp_dir.join(format!("{}.vtf", stem));
+        let src_hash = vtf_input_key(png_path, &tool_key);
+        if reuse_cache && valid_vtf(&out_vtf, &src_hash, VtfMode::AtlasDxt5) {
+            stats.cache_hits += 1;
+            return Ok(out_vtf);
+        }
+        let local_sig_stale = out_vtf.with_extension("vtf.src_hash").is_file();
+        if reuse_cache
+            && !local_sig_stale
+            && !src_hash.is_empty()
+            && try_restore_from_vtf_content_cache(&vtf_cache_dir, &src_hash, VtfMode::AtlasDxt5, &out_vtf)
+        {
+            stats.cache_hits += 1;
+            return Ok(out_vtf);
+        }
+        let t_one = std::time::Instant::now();
+        let res = convert_png_to_vtf_with_mode_cancellable(
+            &tools.vtfcmd,
+            &src_hash,
+            png_path,
+            &tmp_dir,
+            VtfMode::AtlasDxt5,
+            cancel_flag,
+        )?;
+        stats.total_tool_wall_secs += t_one.elapsed().as_secs_f64();
+        stats.process_spawns += 1;
+        if !src_hash.is_empty() {
+            store_in_vtf_content_cache(&vtf_cache_dir, &src_hash, VtfMode::AtlasDxt5, &res);
+        }
+        Ok(res)
     };
     let still_vtf = resolve_water_vtf(water_still_png)?;
     let flow_vtf = resolve_water_vtf(water_flow_png)?;
@@ -1934,23 +2424,28 @@ pub fn compile_water_materials(
         std::fs::create_dir_all(&brush_dir).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&model_dir).map_err(|e| e.to_string())?;
 
-        std::fs::copy(&still_vtf, brush_dir.join("mc_water.vtf")).map_err(|e| e.to_string())?;
-        std::fs::write(brush_dir.join("mc_water.vmt"), &brush_vmt).map_err(|e| e.to_string())?;
-        std::fs::write(brush_dir.join("mc_water_beneath.vmt"), &beneath_vmt)
-            .map_err(|e| e.to_string())?;
+        if copy_file_if_changed(&still_vtf, &brush_dir.join("mc_water.vtf"))? {
+            stats.copy_ops += 1;
+            stats.bytes_written += still_vtf.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+        write_bytes_if_changed(&brush_dir.join("mc_water.vmt"), brush_vmt.as_bytes())?;
+        write_bytes_if_changed(&brush_dir.join("mc_water_beneath.vmt"), beneath_vmt.as_bytes())?;
 
-        std::fs::copy(&flow_vtf, model_dir.join("mc_water_flow.vtf"))
-            .map_err(|e| e.to_string())?;
-        std::fs::write(model_dir.join("mc_water_flow.vmt"), &flow_vmt)
-            .map_err(|e| e.to_string())?;
+        if copy_file_if_changed(&flow_vtf, &model_dir.join("mc_water_flow.vtf"))? {
+            stats.copy_ops += 1;
+            stats.bytes_written += flow_vtf.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+        write_bytes_if_changed(&model_dir.join("mc_water_flow.vmt"), flow_vmt.as_bytes())?;
 
-        std::fs::copy(&still_vtf, model_dir.join("mc_water_still.vtf"))
-            .map_err(|e| e.to_string())?;
-        std::fs::write(model_dir.join("mc_water_still.vmt"), &still_model_vmt)
-            .map_err(|e| e.to_string())?;
+        if copy_file_if_changed(&still_vtf, &model_dir.join("mc_water_still.vtf"))? {
+            stats.copy_ops += 1;
+            stats.bytes_written += still_vtf.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+        write_bytes_if_changed(&model_dir.join("mc_water_still.vmt"), still_model_vmt.as_bytes())?;
     }
 
-    Ok(())
+    stats.wall_secs = t_start.elapsed().as_secs_f64();
+    Ok(stats)
 }
 
 /// Writes an uncompressed BGRA8888 multi-frame VTF v7.2 with full mipmap chain.
@@ -2099,6 +2594,30 @@ pub fn write_multiframe_vtf(path: &Path, frames: &[image::RgbaImage]) -> Result<
     crate::atlas::atomic_rename_replace(&tmp_path, path)
 }
 
+fn compute_anim_entry_hash(entry: &crate::atlas::AnimatedMaterialEntry) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in (entry.frames.len() as u64).to_le_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for f in &entry.frames {
+        for b in f.width().to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for b in f.height().to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for &b in f.as_raw() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("anim_v1:{:016x}", hash)
+}
+
+#[cfg(test)]
 pub fn compile_animated_materials(
     tools: &ToolPaths,
     category: &str,
@@ -2106,8 +2625,22 @@ pub fn compile_animated_materials(
     addon_dir: &Path,
     import_to_gmod: bool,
 ) -> Result<(), String> {
+    compile_animated_materials_ex(tools, category, entries, addon_dir, import_to_gmod, false)
+        .map(|_| ())
+}
+
+pub fn compile_animated_materials_ex(
+    tools: &ToolPaths,
+    category: &str,
+    entries: &[crate::atlas::AnimatedMaterialEntry],
+    addon_dir: &Path,
+    import_to_gmod: bool,
+    reuse_cache: bool,
+) -> Result<VtfCompileStats, String> {
+    let t_start = std::time::Instant::now();
+    let mut stats = VtfCompileStats::default();
     if entries.is_empty() {
-        return Ok(());
+        return Ok(stats);
     }
     let clean_cat = category.trim_matches(|c| c == '/' || c == '\\');
     let mut mat_dests = vec![addon_dir.join("materials")];
@@ -2122,11 +2655,23 @@ pub fn compile_animated_materials(
         for (entry_idx, entry) in entries.iter().enumerate() {
             let vtf_path = model_dir.join(format!("{}.vtf", entry.mat_name));
             if dest_idx == 0 {
-                write_multiframe_vtf(&vtf_path, &entry.frames)?;
+                let cur_hash = compute_anim_entry_hash(entry);
+                let cached = reuse_cache && valid_vtf(&vtf_path, &cur_hash, VtfMode::Animated);
+                if cached {
+                    stats.cache_hits += 1;
+                } else {
+                    write_multiframe_vtf(&vtf_path, &entry.frames)?;
+                    write_vtf_signature_v2(&vtf_path, &cur_hash, VtfMode::Animated);
+                    stats.copy_ops += 1;
+                    stats.bytes_written += vtf_path.metadata().map(|m| m.len()).unwrap_or(0);
+                }
                 primary_vtf_paths.push(vtf_path);
-            } else {
-                std::fs::copy(&primary_vtf_paths[entry_idx], &vtf_path)
-                    .map_err(|e| e.to_string())?;
+            } else if copy_file_if_changed(&primary_vtf_paths[entry_idx], &vtf_path)? {
+                stats.copy_ops += 1;
+                stats.bytes_written += primary_vtf_paths[entry_idx]
+                    .metadata()
+                    .map(|m| m.len())
+                    .unwrap_or(0);
             }
 
             let shader = if entry.unlit_emissive {
@@ -2167,14 +2712,15 @@ pub fn compile_animated_materials(
             lines.push("\t\t}".to_string());
             lines.push("\t}".to_string());
             lines.push("}".to_string());
-            std::fs::write(
-                model_dir.join(format!("{}.vmt", entry.mat_name)),
-                lines.join("\n") + "\n",
-            )
-            .map_err(|e| e.to_string())?;
+            let vmt_body = lines.join("\n") + "\n";
+            write_bytes_if_changed(
+                &model_dir.join(format!("{}.vmt", entry.mat_name)),
+                vmt_body.as_bytes(),
+            )?;
         }
     }
-    Ok(())
+    stats.wall_secs = t_start.elapsed().as_secs_f64();
+    Ok(stats)
 }
 
 fn try_subdivide_phys_smd_and_compile(
@@ -2325,7 +2871,8 @@ pub fn estimate_qc_job_weight(qc_path: &Path) -> u64 {
                 let smd_path = qc_dir.join(smd_rel);
                 if let Ok(meta) = smd_path.metadata() {
                     let sz = meta.len().max(1);
-                    total = total.saturating_add(if is_col { sz.saturating_mul(4) } else { sz });
+                    let w = if is_col { sz.saturating_mul(4) } else { sz };
+                    total = total.saturating_add(w);
                 }
             }
         }
@@ -2359,6 +2906,7 @@ where
     )
 }
 
+#[cfg(test)]
 pub fn compile_chunk_models_cached_weighted<F>(
     tools: &ToolPaths,
     chunks: &mut [CompiledChunkArtifact],
@@ -2371,6 +2919,35 @@ pub fn compile_chunk_models_cached_weighted<F>(
 where
     F: Fn(usize, usize, usize, u64, u64, u64, &str) + Sync,
 {
+    compile_chunk_models_cached_weighted_ex(
+        tools,
+        chunks,
+        addon_dir,
+        import_to_gmod,
+        max_workers,
+        reuse_existing,
+        None,
+        on_job_progress,
+    )
+    .map(|(n, _)| n)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_chunk_models_cached_weighted_ex<F>(
+    tools: &ToolPaths,
+    chunks: &mut [CompiledChunkArtifact],
+    addon_dir: &Path,
+    import_to_gmod: bool,
+    max_workers: usize,
+    reuse_existing: bool,
+    cancel_flag: Option<&AtomicBool>,
+    on_job_progress: F,
+) -> Result<(usize, StudioMdlCompileStats), String>
+where
+    F: Fn(usize, usize, usize, u64, u64, u64, &str) + Sync,
+{
+    let t_start = std::time::Instant::now();
+    let mut stats = StudioMdlCompileStats::default();
     if !tools.studiomdl.is_file() {
         return Err(format!(
             "studiomdl.exe not found: {}",
@@ -2477,20 +3054,18 @@ where
         .map(|s| s.contains("++"))
         .unwrap_or(false);
     // 64-bit studiomdl++ uses mimalloc arenas per process; cap to 4 workers to avoid OS commit exhaustion
-    let num_threads = if is_studiomdl_pp {
+    let worker_cap = if is_studiomdl_pp {
         max_workers.clamp(1, 4)
     } else {
         max_workers.clamp(1, 16)
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build()
-        .map_err(|e| e.to_string())?;
-
     let is_nonempty = |p: &Path| p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false);
     let all_job_rels: Vec<String> = jobs.iter().map(|j| j.mdl_rel.clone()).collect();
     let local_guard = if !import_to_gmod {
-        let backup_root = std::env::temp_dir().join("mcgm_staged_backup");
+        let backup_root = addon_dir
+            .parent()
+            .unwrap_or(addon_dir)
+            .join(".mcgm_staged_backup");
         Some(StagedModelGuard::prepare(
             &tools.game_dir,
             &all_job_rels,
@@ -2499,231 +3074,335 @@ where
     } else {
         None
     };
+
+    // Pre-classify cache hits vs uncached jobs so we hash each QC/SMD ONCE
+    // and skip spawning a Rayon pool when everything is cached.
+    let studio_key = compute_file_fnv1a_hex(&tools.studiomdl).ok_or("Cannot fingerprint StudioMDL")?;
+    let pre_cached: Vec<bool> = jobs
+        .iter()
+        .map(|job| {
+            if !reuse_existing {
+                return false;
+            }
+            let addon_mdl = addon_dir.join(&job.mdl_rel);
+            let addon_phy = addon_mdl.with_extension("phy");
+            let needs_phy = match job.kind {
+                QcJobKind::Main { .. } => qc_has_collision_model(&job.qc_path),
+                QcJobKind::ExtraCol { .. } => true,
+                QcJobKind::Translucent { .. } | QcJobKind::Foliage { .. } => false,
+            };
+            is_nonempty(&addon_mdl)
+                && (!needs_phy || is_nonempty(&addon_phy))
+                && qc_cache_signature_matches(&job.qc_path, &addon_mdl, &studio_key)
+        })
+        .collect();
+    let uncached_count = pre_cached.iter().filter(|&&c| !c).count();
+    let num_threads = if uncached_count == 0 {
+        0
+    } else {
+        uncached_count.min(worker_cap).max(1)
+    };
+    stats.total_models = jobs.len();
+    stats.workers_used = num_threads;
+
     let total_jobs = jobs.len();
     let total_weight: u64 = jobs.iter().map(|j| j.weight).sum();
     let done_jobs = std::sync::atomic::AtomicUsize::new(0);
     let cached_jobs = std::sync::atomic::AtomicUsize::new(0);
     let done_weight = std::sync::atomic::AtomicU64::new(0);
     let cached_weight = std::sync::atomic::AtomicU64::new(0);
+    let spawned_count = std::sync::atomic::AtomicUsize::new(0);
+    let copy_sync_ms = std::sync::atomic::AtomicU64::new(0);
+    let sum_model_ms = std::sync::atomic::AtomicU64::new(0);
+    let slowest: std::sync::Mutex<(f64, String)> = std::sync::Mutex::new((0.0, String::new()));
 
-    let results: Vec<Result<QcOutcome, String>> = pool.install(|| {
-        jobs.into_par_iter()
-            .map(|job| {
-                let mut was_cached = false;
-                let outcome: Result<QcOutcome, String> = match job.kind {
-                    QcJobKind::Main { chunk_idx } => {
-                        let mut used_fallback = false;
-                        let qc_has_collision = std::fs::read_to_string(&job.qc_path)
-                            .map(|t| t.contains("$collisionmodel"))
-                            .unwrap_or(false);
-                        let expected_mdl = tools.game_dir.join(&job.mdl_rel);
-                        let expected_phy = expected_mdl.with_extension("phy");
-                        let addon_mdl = addon_dir.join(&job.mdl_rel);
-                        let addon_phy = addon_mdl.with_extension("phy");
+    let run_job = |(job, is_pre_cached): (QcJob, bool)| -> Result<QcOutcome, String> {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err("Export cancelled by user.".to_string());
+        }
+        let mut was_cached = false;
+        let outcome: Result<QcOutcome, String> = match job.kind {
+            QcJobKind::Main { chunk_idx } => {
+                let mut used_fallback = false;
+                let qc_has_collision = std::fs::read_to_string(&job.qc_path)
+                    .map(|t| t.contains("$collisionmodel"))
+                    .unwrap_or(false);
+                let expected_mdl = tools.game_dir.join(&job.mdl_rel);
+                let expected_phy = expected_mdl.with_extension("phy");
+                let addon_mdl = addon_dir.join(&job.mdl_rel);
+                let addon_phy = addon_mdl.with_extension("phy");
 
-                        if reuse_existing
-                            && is_nonempty(&addon_mdl)
-                            && (!qc_has_collision || is_nonempty(&addon_phy))
-                            && qc_cache_signature_matches(&job.qc_path, &addon_mdl)
-                        {
-                            if import_to_gmod {
-                                sync_cached_model_files(addon_dir, &tools.game_dir, &job.mdl_rel)?;
-                            }
-                            was_cached = true;
-                            let has_phy = is_nonempty(&addon_phy);
-                            Ok(QcOutcome::Main {
-                                chunk_idx,
-                                used_fallback: qc_has_collision && !has_phy,
-                                sub_cols: Vec::new(),
-                            })
-                        } else {
-                            for p in model_sidecar_paths(&tools.game_dir, &job.mdl_rel) {
-                                let _ = std::fs::remove_file(p);
-                            }
-                            if let Some(parent) = expected_mdl.parent() {
-                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                            }
-                            let (ok, first_log) =
-                                run_studiomdl(&tools.studiomdl, &tools.game_dir, &job.qc_path);
-                            let has_mdl = is_nonempty(&expected_mdl);
-                            let has_phy = is_nonempty(&expected_phy);
+                if is_pre_cached {
+                    if import_to_gmod {
+                        let t_cp = std::time::Instant::now();
+                        sync_cached_model_files(addon_dir, &tools.game_dir, &job.mdl_rel)?;
+                        copy_sync_ms.fetch_add(t_cp.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    was_cached = true;
+                    let has_phy = is_nonempty(&addon_phy);
+                    Ok(QcOutcome::Main {
+                        chunk_idx,
+                        used_fallback: qc_has_collision && !has_phy,
+                        sub_cols: Vec::new(),
+                    })
+                } else {
+                    for p in model_sidecar_paths(&tools.game_dir, &job.mdl_rel) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if let Some(parent) = expected_mdl.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let t_one = std::time::Instant::now();
+                    spawned_count.fetch_add(1, Ordering::Relaxed);
+                    let (ok, first_log) = run_studiomdl_cancellable(
+                        &tools.studiomdl,
+                        &tools.game_dir,
+                        &job.qc_path,
+                        cancel_flag,
+                    );
+                    let dt_one = t_one.elapsed().as_secs_f64();
+                    sum_model_ms.fetch_add((dt_one * 1000.0) as u64, Ordering::Relaxed);
+                    if let Ok(mut sl) = slowest.lock() {
+                        if dt_one > sl.0 {
+                            *sl = (dt_one, job.mdl_rel.clone());
+                        }
+                    }
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        return Err("Export cancelled by user.".to_string());
+                    }
+                    let has_mdl = is_nonempty(&expected_mdl);
+                    let has_phy = is_nonempty(&expected_phy);
 
-                            let mut sub_cols: Vec<(PathBuf, String)> = Vec::new();
-                            if !ok || !has_mdl {
-                                // Retrying without physics cannot fix an unwritable output.
-                                if studiomdl_write_failed(&first_log) {
-                                    return Err(format!(
-                                        "StudioMDL could not write {}. Check folder permissions and file locks.\n{}",
-                                        expected_mdl.display(), first_log
-                                    ));
-                                }
-                                if qc_has_collision {
-                                    if let Some(compiled_subs) = try_subdivide_phys_smd_and_compile(
-                                        tools,
-                                        addon_dir,
-                                        &job.qc_path,
-                                        &job.mdl_rel,
-                                    ) {
-                                        sub_cols = compiled_subs;
-                                    }
-                                    strip_collision_from_qc(&job.qc_path)?;
-                                    let (retry_ok, retry_log) = run_studiomdl_verbose(
-                                        &tools.studiomdl,
-                                        &tools.game_dir,
-                                        &job.qc_path,
-                                    );
-                                    let retry_has_mdl = is_nonempty(&expected_mdl);
-                                    if !retry_ok || !retry_has_mdl {
-                                        return Err(format!(
-                                            "StudioMDL failed for {}:\n{}\n--- RETRY WITHOUT COLLISION ---\n{}",
-                                            job.chunk_name, first_log, retry_log
-                                        ));
-                                    }
-                                    used_fallback = sub_cols.is_empty();
-                                } else {
-                                    let (_, verbose_log) = run_studiomdl_verbose(
-                                        &tools.studiomdl,
-                                        &tools.game_dir,
-                                        &job.qc_path,
-                                    );
-                                    return Err(format!(
-                                        "StudioMDL failed for {}:\n{}",
-                                        job.chunk_name,
-                                        if verbose_log.is_empty() {
-                                            first_log
-                                        } else {
-                                            verbose_log
-                                        }
-                                    ));
-                                }
-                            } else if qc_has_collision && !has_phy {
-                                used_fallback = true;
-                            }
-
-                            copy_compiled_model_files(
-                                &tools.game_dir,
+                    let mut sub_cols: Vec<(PathBuf, String)> = Vec::new();
+                    if !ok || !has_mdl {
+                        if studiomdl_write_failed(&first_log) {
+                            return Err(format!(
+                                "StudioMDL could not write {}. Check folder permissions and file locks.\n{}",
+                                expected_mdl.display(), first_log
+                            ));
+                        }
+                        if qc_has_collision {
+                            if let Some(compiled_subs) = try_subdivide_phys_smd_and_compile(
+                                tools,
                                 addon_dir,
+                                &job.qc_path,
                                 &job.mdl_rel,
-                                true,
-                            )?;
-                            write_qc_cache_signature(&job.qc_path, &addon_mdl);
-                            Ok(QcOutcome::Main {
-                                chunk_idx,
-                                used_fallback,
-                                sub_cols,
-                            })
-                        }
-                    }
-                    QcJobKind::Translucent { chunk_idx } | QcJobKind::Foliage { chunk_idx } => {
-                        let is_foliage = matches!(job.kind, QcJobKind::Foliage { .. });
-                        let expected_t_mdl = tools.game_dir.join(&job.mdl_rel);
-                        let addon_t_mdl = addon_dir.join(&job.mdl_rel);
-                        if reuse_existing
-                            && is_nonempty(&addon_t_mdl)
-                            && qc_cache_signature_matches(&job.qc_path, &addon_t_mdl)
-                        {
-                            if import_to_gmod {
-                                sync_cached_model_files(addon_dir, &tools.game_dir, &job.mdl_rel)?;
+                            ) {
+                                sub_cols = compiled_subs;
                             }
-                            was_cached = true;
-                            Ok(if is_foliage {
-                                QcOutcome::Foliage { chunk_idx, ok: true }
-                            } else {
-                                QcOutcome::Translucent { chunk_idx, ok: true }
-                            })
+                            strip_collision_from_qc(&job.qc_path)?;
+                            spawned_count.fetch_add(1, Ordering::Relaxed);
+                            let (retry_ok, retry_log) = run_studiomdl_verbose_cancellable(
+                                &tools.studiomdl,
+                                &tools.game_dir,
+                                &job.qc_path,
+                                cancel_flag,
+                            );
+                            let retry_has_mdl = is_nonempty(&expected_mdl);
+                            if !retry_ok || !retry_has_mdl {
+                                return Err(format!(
+                                    "StudioMDL failed for {}:\n{}\n--- RETRY WITHOUT COLLISION ---\n{}",
+                                    job.chunk_name, first_log, retry_log
+                                ));
+                            }
+                            used_fallback = sub_cols.is_empty();
                         } else {
-                            for p in model_sidecar_paths(&tools.game_dir, &job.mdl_rel) {
-                                let _ = std::fs::remove_file(p);
-                            }
-                            if let Some(parent) = expected_t_mdl.parent() {
-                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                            }
-                            let (t_status, _t_log) =
-                                run_studiomdl(&tools.studiomdl, &tools.game_dir, &job.qc_path);
-                            let t_has_mdl = is_nonempty(&expected_t_mdl);
-                            let ok = t_status
-                                && t_has_mdl
-                                && copy_compiled_model_files(
-                                    &tools.game_dir,
-                                    addon_dir,
-                                    &job.mdl_rel,
-                                    true,
-                                )
-                                .is_ok();
-                            if ok {
-                                write_qc_cache_signature(&job.qc_path, &addon_t_mdl);
-                            }
-                            Ok(if is_foliage {
-                                QcOutcome::Foliage { chunk_idx, ok }
-                            } else {
-                                QcOutcome::Translucent { chunk_idx, ok }
-                            })
+                            spawned_count.fetch_add(1, Ordering::Relaxed);
+                            let (_, verbose_log) = run_studiomdl_verbose_cancellable(
+                                &tools.studiomdl,
+                                &tools.game_dir,
+                                &job.qc_path,
+                                cancel_flag,
+                            );
+                            return Err(format!(
+                                "StudioMDL failed for {}:\n{}",
+                                job.chunk_name,
+                                if verbose_log.is_empty() {
+                                    first_log
+                                } else {
+                                    verbose_log
+                                }
+                            ));
                         }
+                    } else if qc_has_collision && !has_phy {
+                        used_fallback = true;
                     }
-                    QcJobKind::ExtraCol { chunk_idx, col_idx } => {
-                        let expected_c_mdl = tools.game_dir.join(&job.mdl_rel);
-                        let expected_c_phy = expected_c_mdl.with_extension("phy");
-                        let addon_c_mdl = addon_dir.join(&job.mdl_rel);
-                        let addon_c_phy = addon_c_mdl.with_extension("phy");
-                        if reuse_existing
-                            && is_nonempty(&addon_c_mdl)
-                            && is_nonempty(&addon_c_phy)
-                            && qc_cache_signature_matches(&job.qc_path, &addon_c_mdl)
-                        {
-                            if import_to_gmod {
-                                sync_cached_model_files(addon_dir, &tools.game_dir, &job.mdl_rel)?;
-                            }
-                            was_cached = true;
-                            Ok(QcOutcome::ExtraCol {
-                                chunk_idx,
-                                col_idx,
-                                ok: true,
-                            })
-                        } else {
-                            for p in model_sidecar_paths(&tools.game_dir, &job.mdl_rel) {
-                                let _ = std::fs::remove_file(p);
-                            }
-                            if let Some(parent) = expected_c_mdl.parent() {
-                                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                            }
-                            let (c_status, _c_log) =
-                                run_studiomdl(&tools.studiomdl, &tools.game_dir, &job.qc_path);
-                            let has_c_mdl = is_nonempty(&expected_c_mdl);
-                            let has_c_phy = is_nonempty(&expected_c_phy);
-                            let ok = c_status
-                                && has_c_mdl
-                                && has_c_phy
-                                && copy_compiled_model_files(
-                                    &tools.game_dir,
-                                    addon_dir,
-                                    &job.mdl_rel,
-                                    true,
-                                )
-                                .is_ok();
-                            if ok {
-                                write_qc_cache_signature(&job.qc_path, &addon_c_mdl);
-                            }
-                            Ok(QcOutcome::ExtraCol {
-                                chunk_idx,
-                                col_idx,
-                                ok,
-                            })
-                        }
-                    }
-                };
-                if was_cached {
-                    cached_jobs.fetch_add(1, Ordering::Relaxed);
-                    cached_weight.fetch_add(job.weight, Ordering::Relaxed);
+
+                    let t_cp = std::time::Instant::now();
+                    copy_compiled_model_files(
+                        &tools.game_dir,
+                        addon_dir,
+                        &job.mdl_rel,
+                        true,
+                    )?;
+                    write_qc_cache_signature(&job.qc_path, &addon_mdl, &studio_key);
+                    copy_sync_ms.fetch_add(t_cp.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    Ok(QcOutcome::Main {
+                        chunk_idx,
+                        used_fallback,
+                        sub_cols,
+                    })
                 }
-                let done = done_jobs.fetch_add(1, Ordering::Relaxed) + 1;
-                let cached = cached_jobs.load(Ordering::Relaxed);
-                let dw = done_weight.fetch_add(job.weight, Ordering::Relaxed) + job.weight;
-                let cw = cached_weight.load(Ordering::Relaxed);
-                on_job_progress(done, total_jobs, cached, dw, total_weight, cw, &job.chunk_name);
-                outcome
-            })
-            .collect()
-    });
+            }
+            QcJobKind::Translucent { chunk_idx } | QcJobKind::Foliage { chunk_idx } => {
+                let is_foliage = matches!(job.kind, QcJobKind::Foliage { .. });
+                let expected_t_mdl = tools.game_dir.join(&job.mdl_rel);
+                let addon_t_mdl = addon_dir.join(&job.mdl_rel);
+                if is_pre_cached {
+                    if import_to_gmod {
+                        let t_cp = std::time::Instant::now();
+                        sync_cached_model_files(addon_dir, &tools.game_dir, &job.mdl_rel)?;
+                        copy_sync_ms.fetch_add(t_cp.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    was_cached = true;
+                    Ok(if is_foliage {
+                        QcOutcome::Foliage { chunk_idx, ok: true }
+                    } else {
+                        QcOutcome::Translucent { chunk_idx, ok: true }
+                    })
+                } else {
+                    for p in model_sidecar_paths(&tools.game_dir, &job.mdl_rel) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if let Some(parent) = expected_t_mdl.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let t_one = std::time::Instant::now();
+                    spawned_count.fetch_add(1, Ordering::Relaxed);
+                    let (t_status, _t_log) = run_studiomdl_cancellable(
+                        &tools.studiomdl,
+                        &tools.game_dir,
+                        &job.qc_path,
+                        cancel_flag,
+                    );
+                    let dt_one = t_one.elapsed().as_secs_f64();
+                    sum_model_ms.fetch_add((dt_one * 1000.0) as u64, Ordering::Relaxed);
+                    if let Ok(mut sl) = slowest.lock() {
+                        if dt_one > sl.0 {
+                            *sl = (dt_one, job.mdl_rel.clone());
+                        }
+                    }
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        return Err("Export cancelled by user.".to_string());
+                    }
+                    let t_has_mdl = is_nonempty(&expected_t_mdl);
+                    let t_cp = std::time::Instant::now();
+                    let ok = t_status
+                        && t_has_mdl
+                        && copy_compiled_model_files(
+                            &tools.game_dir,
+                            addon_dir,
+                            &job.mdl_rel,
+                            true,
+                        )
+                        .is_ok();
+                    if ok {
+                        write_qc_cache_signature(&job.qc_path, &addon_t_mdl, &studio_key);
+                    }
+                    copy_sync_ms.fetch_add(t_cp.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    Ok(if is_foliage {
+                        QcOutcome::Foliage { chunk_idx, ok }
+                    } else {
+                        QcOutcome::Translucent { chunk_idx, ok }
+                    })
+                }
+            }
+            QcJobKind::ExtraCol { chunk_idx, col_idx } => {
+                let expected_c_mdl = tools.game_dir.join(&job.mdl_rel);
+                let expected_c_phy = expected_c_mdl.with_extension("phy");
+                let addon_c_mdl = addon_dir.join(&job.mdl_rel);
+                if is_pre_cached {
+                    if import_to_gmod {
+                        let t_cp = std::time::Instant::now();
+                        sync_cached_model_files(addon_dir, &tools.game_dir, &job.mdl_rel)?;
+                        copy_sync_ms.fetch_add(t_cp.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    was_cached = true;
+                    Ok(QcOutcome::ExtraCol {
+                        chunk_idx,
+                        col_idx,
+                        ok: true,
+                    })
+                } else {
+                    for p in model_sidecar_paths(&tools.game_dir, &job.mdl_rel) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    if let Some(parent) = expected_c_mdl.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let t_one = std::time::Instant::now();
+                    spawned_count.fetch_add(1, Ordering::Relaxed);
+                    let (c_status, _c_log) = run_studiomdl_cancellable(
+                        &tools.studiomdl,
+                        &tools.game_dir,
+                        &job.qc_path,
+                        cancel_flag,
+                    );
+                    let dt_one = t_one.elapsed().as_secs_f64();
+                    sum_model_ms.fetch_add((dt_one * 1000.0) as u64, Ordering::Relaxed);
+                    if let Ok(mut sl) = slowest.lock() {
+                        if dt_one > sl.0 {
+                            *sl = (dt_one, job.mdl_rel.clone());
+                        }
+                    }
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        return Err("Export cancelled by user.".to_string());
+                    }
+                    let has_c_mdl = is_nonempty(&expected_c_mdl);
+                    let has_c_phy = is_nonempty(&expected_c_phy);
+                    let t_cp = std::time::Instant::now();
+                    let ok = c_status
+                        && has_c_mdl
+                        && has_c_phy
+                        && copy_compiled_model_files(
+                            &tools.game_dir,
+                            addon_dir,
+                            &job.mdl_rel,
+                            true,
+                        )
+                        .is_ok();
+                    if ok {
+                        write_qc_cache_signature(&job.qc_path, &addon_c_mdl, &studio_key);
+                    }
+                    copy_sync_ms.fetch_add(t_cp.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    Ok(QcOutcome::ExtraCol {
+                        chunk_idx,
+                        col_idx,
+                        ok,
+                    })
+                }
+            }
+        };
+        if was_cached {
+            cached_jobs.fetch_add(1, Ordering::Relaxed);
+            cached_weight.fetch_add(job.weight, Ordering::Relaxed);
+        }
+        let done = done_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+        let cached = cached_jobs.load(Ordering::Relaxed);
+        let dw = done_weight.fetch_add(job.weight, Ordering::Relaxed) + job.weight;
+        let cw = cached_weight.load(Ordering::Relaxed);
+        on_job_progress(done, total_jobs, cached, dw, total_weight, cw, &job.chunk_name);
+        outcome
+    };
+
+    let paired_jobs: Vec<(QcJob, bool)> = jobs.into_iter().zip(pre_cached).collect();
+    let results: Vec<Result<QcOutcome, String>> = if num_threads == 0 {
+        paired_jobs.into_iter().map(run_job).collect()
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build()
+            .map_err(|e| e.to_string())?;
+        // Indexed Rayon splits a sorted slice into ranges, so a worker can start
+        // at the light end. Pull from one ordered iterator, then restore result order.
+        let mut finished: Vec<_> = pool.install(|| {
+            paired_jobs.into_iter().enumerate().par_bridge()
+                .map(|(index, job)| (index, run_job(job)))
+                .collect()
+        });
+        finished.sort_unstable_by_key(|(index, _)| *index);
+        finished.into_iter().map(|(_, result)| result).collect()
+    };
 
     let compile_res: Result<usize, String> = (|| {
         let mut trans_ok_flags = vec![false; chunks.len()];
@@ -2801,12 +3480,23 @@ where
         Ok(chunks.len())
     })();
 
+    stats.wall_secs = t_start.elapsed().as_secs_f64();
+    stats.cache_hits = cached_jobs.load(Ordering::Relaxed);
+    stats.process_spawns = spawned_count.load(Ordering::Relaxed);
+    stats.compiled_models = stats.total_models.saturating_sub(stats.cache_hits);
+    stats.copy_sync_secs = copy_sync_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+    stats.sum_model_wall_secs = sum_model_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+    if let Ok(sl) = slowest.lock() {
+        stats.max_single_model_secs = sl.0;
+        stats.slowest_model_name = sl.1.clone();
+    }
+
     let restore_res = match local_guard {
         Some(guard) => guard.finish(),
         None => Ok(()),
     };
     match (compile_res, restore_res) {
-        (Ok(n), Ok(())) => Ok(n),
+        (Ok(n), Ok(())) => Ok((n, stats)),
         (Err(e), Ok(())) => Err(e),
         (Ok(_), Err(re)) => Err(re),
         (Err(e), Err(re)) => Err(format!(
@@ -2825,18 +3515,33 @@ pub(crate) fn studiomdl_write_failed(log: &str) -> bool {
 }
 
 fn run_studiomdl(studiomdl: &Path, game_dir: &Path, qc_path: &Path) -> (bool, String) {
-    run_studiomdl_with_verbosity(studiomdl, game_dir, qc_path, false)
+    run_studiomdl_with_verbosity_cancellable(studiomdl, game_dir, qc_path, false, None)
 }
 
-fn run_studiomdl_verbose(studiomdl: &Path, game_dir: &Path, qc_path: &Path) -> (bool, String) {
-    run_studiomdl_with_verbosity(studiomdl, game_dir, qc_path, true)
+fn run_studiomdl_cancellable(
+    studiomdl: &Path,
+    game_dir: &Path,
+    qc_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> (bool, String) {
+    run_studiomdl_with_verbosity_cancellable(studiomdl, game_dir, qc_path, false, cancel_flag)
 }
 
-fn run_studiomdl_with_verbosity(
+fn run_studiomdl_verbose_cancellable(
+    studiomdl: &Path,
+    game_dir: &Path,
+    qc_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> (bool, String) {
+    run_studiomdl_with_verbosity_cancellable(studiomdl, game_dir, qc_path, true, cancel_flag)
+}
+
+fn run_studiomdl_with_verbosity_cancellable(
     studiomdl: &Path,
     game_dir: &Path,
     qc_path: &Path,
     verbose: bool,
+    cancel_flag: Option<&AtomicBool>,
 ) -> (bool, String) {
     let mut cmd = Command::new(studiomdl);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2864,7 +3569,7 @@ fn run_studiomdl_with_verbosity(
     } else {
         cmd.arg(qc_path);
     }
-    match cmd.output() {
+    match run_command_cancellable(&mut cmd, cancel_flag) {
         Ok(out) => {
             let stdout_s = String::from_utf8_lossy(&out.stdout);
             let stderr_s = String::from_utf8_lossy(&out.stderr);
@@ -2978,7 +3683,7 @@ fn copy_compiled_model_files(
             if let Some(p) = dst.parent() {
                 std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
-            std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+            atomic_copy_file(&src, &dst)?;
             if !keep_in_game_dir {
                 let _ = std::fs::remove_file(&src);
             }
@@ -3079,22 +3784,39 @@ pub fn qc_has_collision_model(qc_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn qc_cache_signature_matches(qc_path: &Path, addon_mdl: &Path) -> bool {
-    let Some(expected) = compute_qc_cache_hash(qc_path) else {
-        return false;
-    };
-    let sig_path = addon_mdl.with_extension("mcgm_hash");
-    std::fs::read_to_string(sig_path)
-        .map(|s| s.trim() == expected)
-        .unwrap_or(false)
+// Reconstruct from the fixed extension list. Never interpret paths from a manifest.
+// Exact equality rejects truncation, duplicate keys and obsolete optional files.
+fn model_manifest(qc: &Path, mdl: &Path, tool: &str) -> Option<String> {
+    let input = compute_qc_cache_hash(qc)?;
+    let mut manifest = format!("v3\nqc={input}\nstudio={tool}\n");
+    for ext in MODEL_SIDECAR_EXTS {
+        let key = &ext[1..];
+        let path = mdl.with_extension(key);
+        let required = matches!(key, "mdl" | "vvd" | "dx90.vtx")
+            || (key == "phy" && qc_has_collision_model(qc));
+        if !path.try_exists().ok()? && !required {
+            continue;
+        }
+        let len = path.metadata().ok()?.len();
+        if len == 0 {
+            return None;
+        }
+        let hash = compute_file_fnv1a_hex(&path)?;
+        manifest.push_str(&format!("{key}={len}:{hash}\n"));
+    }
+    Some(manifest)
 }
 
-pub fn write_qc_cache_signature(qc_path: &Path, addon_mdl: &Path) {
-    if let Some(hash) = compute_qc_cache_hash(qc_path) {
-        let _ = crate::atlas::atomic_write_bytes(
-            &addon_mdl.with_extension("mcgm_hash"),
-            hash.as_bytes(),
-        );
+pub fn qc_cache_signature_matches(qc: &Path, mdl: &Path, tool: &str) -> bool {
+    let Ok(saved) = std::fs::read_to_string(mdl.with_extension("mcgm_hash")) else {
+        return false;
+    };
+    model_manifest(qc, mdl, tool).is_some_and(|expected| saved == expected)
+}
+
+pub fn write_qc_cache_signature(qc: &Path, mdl: &Path, tool: &str) {
+    if let Some(manifest) = model_manifest(qc, mdl, tool) {
+        let _ = crate::atlas::atomic_write_bytes(&mdl.with_extension("mcgm_hash"), manifest.as_bytes());
     }
 }
 
@@ -3322,6 +4044,15 @@ impl StagedModelGuard {
 
         if let (false, Some(ref bdir)) = (kept_backup_files, &self.backup_dir) {
             let _ = std::fs::remove_dir(bdir);
+            if let Some(parent) = bdir.parent() {
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == ".mcgm_staged_backup")
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
         }
 
         if failures.is_empty() {
@@ -3368,10 +4099,7 @@ fn sync_cached_model_files(
         let src = addon_dir.join(&rel);
         let dst = game_dir.join(&rel);
         if src.is_file() {
-            if let Some(p) = dst.parent() {
-                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-            }
-            std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+            copy_file_if_changed(&src, &dst)?;
         } else if dst.is_file() {
             let _ = std::fs::remove_file(&dst);
         }
@@ -3379,6 +4107,7 @@ fn sync_cached_model_files(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn stage_cached_models_to_game_dir(
     addon_dir: &Path,
     game_dir: &Path,
@@ -3408,10 +4137,10 @@ pub fn stage_cached_models_to_game_dir(
             }
         }
     }
-    for model_rel_path in rel_paths {
-        sync_cached_model_files(addon_dir, game_dir, model_rel_path)?;
-    }
-    Ok(())
+    use rayon::prelude::*;
+    rel_paths.into_par_iter().try_for_each(|model_rel_path| {
+        sync_cached_model_files(addon_dir, game_dir, model_rel_path)
+    })
 }
 
 struct StreamedOutput {
@@ -3427,6 +4156,9 @@ fn run_streaming_tool<F: FnMut(&str)>(
     cancel_flag: Option<&AtomicBool>,
     log_cb: &mut F,
 ) -> Result<StreamedOutput, String> {
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("Export cancelled by user.".into());
+    }
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
@@ -3479,8 +4211,7 @@ fn run_streaming_tool<F: FnMut(&str)>(
     loop {
         if let Some(flag) = cancel_flag {
             if flag.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_compiler(&mut child);
                 let _ = h_out.join();
                 let _ = h_err.join();
                 return Err("Export cancelled by user.".to_string());
@@ -3640,15 +4371,27 @@ pub fn choose_adaptive_vbsp_blocksize(max_span_hu: f64) -> u32 {
 }
 
 fn parse_vmf_max_horizontal_span(vmf_path: &Path) -> f64 {
-    let Ok(text) = std::fs::read_to_string(vmf_path) else {
+    let Ok(file) = std::fs::File::open(vmf_path) else {
         return 4096.0;
     };
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut line = String::new();
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for line in text.lines() {
+    loop {
+        line.clear();
+        let Ok(n) = std::io::BufRead::read_line(&mut reader, &mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
         let t = line.trim();
+        if t == "entity" {
+            break;
+        }
         if !t.starts_with("\"plane\"") {
             continue;
         }
@@ -3671,9 +4414,6 @@ fn parse_vmf_max_horizontal_span(vmf_path: &Path) -> f64 {
                 }
             }
             rest = &after[close + 1..];
-        }
-        if t.contains("\"entity\"") {
-            break;
         }
     }
     if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
@@ -4247,31 +4987,39 @@ fn pack_gma_v3_native_impl<F: FnMut(&Path) -> Result<(), String>>(
         write_tracked(&mut out, &mut header_crc, &[0u8])?;
         write_tracked(&mut out, &mut header_crc, &1i32.to_le_bytes())?; // Addon version
 
+        use rayon::prelude::*;
+        let file_stats: Vec<(u64, u32)> = files
+            .par_iter()
+            .map(|(_, path)| -> Result<(u64, u32), String> {
+                let mut f = std::fs::File::open(path)
+                    .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
+                let mut local_buf = [0u8; 65536];
+                let mut file_crc = flate2::Crc::new();
+                let mut actual_size: u64 = 0;
+                loop {
+                    let n = f
+                        .read(&mut local_buf)
+                        .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    file_crc.update(&local_buf[..n]);
+                    actual_size += n as u64;
+                }
+                Ok((actual_size, file_crc.sum()))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
         let mut buf = vec![0u8; 65536];
         let mut file_sizes: Vec<u64> = Vec::with_capacity(files.len());
-        for (idx, (rel, path)) in files.iter().enumerate() {
+        for (idx, ((rel, _), (actual_size, crc_sum))) in files.iter().zip(file_stats).enumerate() {
             let file_num = (idx + 1) as u32;
-            let mut f = std::fs::File::open(path)
-                .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
-            let mut file_crc = flate2::Crc::new();
-            let mut actual_size: u64 = 0;
-            loop {
-                let n = f
-                    .read(&mut buf)
-                    .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
-                if n == 0 {
-                    break;
-                }
-                file_crc.update(&buf[..n]);
-                actual_size += n as u64;
-            }
             file_sizes.push(actual_size);
-
             write_tracked(&mut out, &mut header_crc, &file_num.to_le_bytes())?;
             write_tracked(&mut out, &mut header_crc, rel.as_bytes())?;
             write_tracked(&mut out, &mut header_crc, &[0u8])?;
             write_tracked(&mut out, &mut header_crc, &(actual_size as i64).to_le_bytes())?;
-            write_tracked(&mut out, &mut header_crc, &file_crc.sum().to_le_bytes())?;
+            write_tracked(&mut out, &mut header_crc, &crc_sum.to_le_bytes())?;
         }
         write_tracked(&mut out, &mut header_crc, &0u32.to_le_bytes())?; // End of file list
         out.flush().map_err(|e| e.to_string())?;
@@ -4345,12 +5093,138 @@ pub fn create_gma_addon<F: FnMut(&str)>(
     if let Some(parent) = out_gma.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {}", e))?;
     }
-    let parent = out_gma.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let staging = tempfile::tempdir_in(parent).map_err(|e| format!("Stage GMA: {e}"))?;
-    let staged = staging.path().join("addon.gma");
+    let staged = make_temp_gma_path(out_gma, "stage");
+    let mut staged_guard = TempFileGuard::new(staged.clone());
     pack_staged_gma(tools, addon_dir, &staged, map_name, &mut log_cb)?;
     std::fs::rename(&staged, out_gma).map_err(|e| format!("Replace {}: {e}", out_gma.display()))?;
+    staged_guard.disarm();
     Ok(out_gma.to_path_buf())
+}
+
+/// Soft cap for generated atlas, SMD and staged VTF files, including metadata.
+/// Evict oldest writes first (reads do not refresh age). Protected files may exceed the cap.
+pub fn enforce_cache_size_limit(
+    work_dir: &Path,
+    max_bytes: u64,
+    protected_paths: &std::collections::HashSet<PathBuf>,
+) -> CachePruneStats {
+    let mut stats = CachePruneStats::default();
+    if !work_dir.is_dir() || max_bytes == u64::MAX {
+        return stats;
+    }
+    let norm_protected: std::collections::HashSet<String> = protected_paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .collect();
+
+    struct CacheEntry {
+        path: PathBuf,
+        size: u64,
+        mtime: std::time::SystemTime,
+    }
+    let mut entries: Vec<CacheEntry> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![
+        work_dir.join("vtf_stage"),
+        work_dir.join("vtf_water"),
+        work_dir.join("water").join("vtf_water"),
+        work_dir.join("smd"),
+    ];
+    let mut total_bytes: u64 = 0;
+
+    // Also inspect top-level atlas_*.png / atlas_*.json in work_dir.
+    if let Ok(rd) = std::fs::read_dir(work_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with("atlas_")
+                        && (name.ends_with(".png") || name.ends_with(".json"))
+                    {
+                        if let Ok(meta) = p.metadata() {
+                            let sz = meta.len();
+                            total_bytes = total_bytes.saturating_add(sz);
+                            let key = p.to_string_lossy().to_ascii_lowercase();
+                            if !norm_protected.contains(&key) {
+                                entries.push(CacheEntry {
+                                    path: p,
+                                    size: sz,
+                                    mtime: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(dir) = stack.pop() {
+        // Never prune through junctions or symlinks into a different directory.
+        if dir.ancestors().take_while(|p| *p != work_dir).any(|p| {
+            use std::os::windows::fs::MetadataExt;
+            p.symlink_metadata().map_or(true, |m| m.file_attributes() & 0x400 != 0)
+        }) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                if let Ok(meta) = p.metadata() {
+                    let sz = meta.len();
+                    total_bytes = total_bytes.saturating_add(sz);
+                    let key = p.to_string_lossy().to_ascii_lowercase();
+                    if !norm_protected.contains(&key) {
+                        entries.push(CacheEntry {
+                            path: p,
+                            size: sz,
+                            mtime: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    stats.total_bytes_before = total_bytes;
+    stats.total_bytes_after = total_bytes;
+    if total_bytes <= max_bytes {
+        return stats;
+    }
+
+    entries.sort_by_key(|e| e.mtime);
+    for entry in entries {
+        if stats.total_bytes_after <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&entry.path).is_ok() {
+            stats.total_bytes_after = stats.total_bytes_after.saturating_sub(entry.size);
+            stats.evicted_files += 1;
+            stats.evicted_bytes = stats.evicted_bytes.saturating_add(entry.size);
+            // Companions are counted separately. Respect protection even if only
+            // the metadata was explicitly pinned.
+            if entry.path.extension().is_some_and(|ext| ext == "vtf") {
+                for ext in ["vtf.src_hash", "meta"] {
+                    let side = entry.path.with_extension(ext);
+                    if norm_protected.contains(&side.to_string_lossy().to_ascii_lowercase()) {
+                        continue;
+                    }
+                    if let Ok(sm) = side.metadata() {
+                        if std::fs::remove_file(&side).is_ok() {
+                            stats.total_bytes_after = stats.total_bytes_after.saturating_sub(sm.len());
+                            stats.evicted_bytes += sm.len();
+                            stats.evicted_files += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stats
 }
 
 fn pack_staged_gma(
@@ -5036,6 +5910,57 @@ pub fn render_orthographic_map_preview(
     fill_rect_rgba(&mut img, 510, 0, 512, 512, [0, 0, 0, 255]);
 
     img
+}
+
+#[test]
+fn failed_publish_retains_previous_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("old.vtf");
+    std::fs::write(&dst, b"old").unwrap();
+    assert!(crate::atlas::atomic_rename_replace(&dir.path().join("missing"), &dst).is_err());
+    assert_eq!(std::fs::read(dst).unwrap(), b"old");
+}
+
+#[test]
+fn vtf_interrupt_and_tool_change_invalidate_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("vtf.cmd");
+    let png = dir.path().join("tile.png");
+    let dst = png.with_extension("vtf");
+    std::fs::write(&png, b"image").unwrap();
+    std::fs::write(&dst, b"old").unwrap();
+    let compile = |cancel| {
+        let key = vtf_input_key(&png, &compute_file_fnv1a_hex(&tool).unwrap());
+        convert_png_to_vtf_with_mode_cancellable(
+            &tool, &key, &png, dir.path(), VtfMode::Skybox, cancel,
+        )
+    };
+    let script = "@echo off\r\necho data>\"%~4\\tile.vtf\"\r\n";
+    std::fs::write(&tool, format!("{script}exit /b 1\r\n")).unwrap();
+    assert!(compile(None).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+    std::fs::write(&tool, script).unwrap();
+    let cancel = AtomicBool::new(true);
+    assert!(compile(Some(&cancel)).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"old");
+    compile(None).unwrap();
+    let valid = || valid_vtf(&dst, &vtf_input_key(&png, &compute_file_fnv1a_hex(&tool).unwrap()), VtfMode::Skybox);
+    assert!(valid());
+    std::fs::write(&tool, format!("{script}rem updated\r\n")).unwrap();
+    assert!(!valid());
+}
+
+#[test]
+fn bsp_stage_honors_cancel_before_spawn_and_can_retry() {
+    let cancel = AtomicBool::new(true);
+    let run = || {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/c", "echo ok"]);
+        run_streaming_tool(cmd, "mock VBSP", Some(&cancel), &mut |_| {})
+    };
+    assert!(matches!(run(), Err(e) if e.contains("cancelled")));
+    cancel.store(false, Ordering::Relaxed);
+    assert!(run().is_ok());
 }
 
 #[cfg(test)]

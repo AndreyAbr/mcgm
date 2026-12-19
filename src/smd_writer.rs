@@ -56,8 +56,36 @@ pub fn write_visual_smd_parts(
     let oy = origin_source[1] as f32;
     let oz = origin_source[2] as f32;
 
-    let mut sorted_tris: Vec<&MeshTri> = tris.iter().collect();
-    sorted_tris.sort_by(|a, b| a.material.cmp(&b.material));
+    let mut mat_groups: std::collections::BTreeMap<&str, Vec<&MeshTri>> =
+        std::collections::BTreeMap::new();
+    for tri in tris {
+        mat_groups.entry(tri.material.as_ref()).or_default().push(tri);
+    }
+    let mut sorted_tris: Vec<&MeshTri> = Vec::with_capacity(tris.len());
+    for (_, group) in mat_groups {
+        sorted_tris.extend(group);
+    }
+
+    let mut line_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+
+    #[inline]
+    fn fast_axis_normal_bytes(nx: f32, ny: f32, nz: f32) -> Option<&'static [u8]> {
+        if ny == 1.0 && nx == 0.0 && nz == 0.0 {
+            Some(b"1.000000 0.000000 0.000000")
+        } else if ny == -1.0 && nx == 0.0 && nz == 0.0 {
+            Some(b"-1.000000 0.000000 0.000000")
+        } else if nx == -1.0 && ny == 0.0 && nz == 0.0 {
+            Some(b"0.000000 1.000000 0.000000")
+        } else if nx == 1.0 && ny == 0.0 && nz == 0.0 {
+            Some(b"0.000000 -1.000000 0.000000")
+        } else if nz == 1.0 && nx == 0.0 && ny == 0.0 {
+            Some(b"0.000000 0.000000 1.000000")
+        } else if nz == -1.0 && nx == 0.0 && ny == 0.0 {
+            Some(b"0.000000 0.000000 -1.000000")
+        } else {
+            None
+        }
+    }
 
     for (part_idx, chunk_slice) in sorted_tris.chunks(MAX_TRIS_PER_SMD).enumerate() {
         let filename = format!("{}_part_{}.smd", file_prefix, part_idx);
@@ -66,14 +94,15 @@ pub fn write_visual_smd_parts(
             .map_err(|e| format!("Failed creating {}: {}", full_path.display(), e))?;
         let mut w = BufWriter::with_capacity(256 * 1024, file);
 
-        writeln!(
-            w,
-            "version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000\nend\ntriangles"
+        w.write_all(
+            b"version 1\nnodes\n0 \"root\" -1\nend\nskeleton\ntime 0\n0 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000\nend\ntriangles\n",
         )
         .map_err(|e| e.to_string())?;
 
+        line_buf.clear();
         for tri in chunk_slice {
-            writeln!(w, "{}", tri.material).map_err(|e| e.to_string())?;
+            line_buf.extend_from_slice(tri.material.as_bytes());
+            line_buf.push(b'\n');
             for vi in 0..3 {
                 let lx = tri.pos[vi][0] - ox;
                 let ly = tri.pos[vi][1] - oy;
@@ -82,15 +111,32 @@ pub fn write_visual_smd_parts(
                 let nx = tri.norm[vi][0];
                 let ny = tri.norm[vi][1];
                 let nz = tri.norm[vi][2];
-                writeln!(
-                    w,
-                    "0 {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
-                    ly, -lx, lz, ny, -nx, nz, tri.uv[vi][0], tri.uv[vi][1]
-                )
-                .map_err(|e| e.to_string())?;
+                if let Some(nb) = fast_axis_normal_bytes(nx, ny, nz) {
+                    let _ = write!(
+                        line_buf,
+                        "0 {:.6} {:.6} {:.6} ",
+                        ly, -lx, lz
+                    );
+                    line_buf.extend_from_slice(nb);
+                    let _ = writeln!(line_buf, " {:.6} {:.6}", tri.uv[vi][0], tri.uv[vi][1]);
+                } else {
+                    let _ = writeln!(
+                        line_buf,
+                        "0 {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
+                        ly, -lx, lz, ny, -nx, nz, tri.uv[vi][0], tri.uv[vi][1]
+                    );
+                }
+            }
+            if line_buf.len() >= 48 * 1024 {
+                w.write_all(&line_buf).map_err(|e| e.to_string())?;
+                line_buf.clear();
             }
         }
-        writeln!(w, "end").map_err(|e| e.to_string())?;
+        if !line_buf.is_empty() {
+            w.write_all(&line_buf).map_err(|e| e.to_string())?;
+            line_buf.clear();
+        }
+        w.write_all(b"end\n").map_err(|e| e.to_string())?;
         w.flush().map_err(|e| e.to_string())?;
         paths.push(full_path);
     }
@@ -425,7 +471,10 @@ fn emit_chunk_smds_and_qcs_inner(
     defer_secondary: bool,
 ) -> Result<(CompiledChunkArtifact, Vec<DeferredSecondaryCollision>), String> {
     let clean_export = sanitize_export_prefix(export_name);
-    let model_stem = if clean_export.is_empty() || chunk.name.starts_with(&format!("{}_", clean_export)) {
+    let model_stem = if clean_export.is_empty()
+        || (chunk.name.starts_with(clean_export.as_str())
+            && chunk.name.as_bytes().get(clean_export.len()) == Some(&b'_'))
+    {
         chunk.name.clone()
     } else {
         format!("{}_{}", clean_export, chunk.name)
@@ -706,26 +755,82 @@ pub fn emit_regional_collision_artifacts(
     let ref_smd_path = out_dir.join(&ref_smd_name);
     write_dummy_collision_ref_smd(&ref_smd_path)?;
 
-    let mut artifacts = Vec::with_capacity(grouped.len());
-    for (((rx, rz), sp), mut boxes) in grouped {
-        boxes.sort_by(|a, b| {
-            let acx = a.box_coords[0] + a.box_coords[3];
-            let bcx = b.box_coords[0] + b.box_coords[3];
-            let acy = a.box_coords[1] + a.box_coords[4];
-            let bcy = b.box_coords[1] + b.box_coords[4];
-            let acz = a.box_coords[2] + a.box_coords[5];
-            let bcz = b.box_coords[2] + b.box_coords[5];
-            acx.total_cmp(&bcx)
-                .then_with(|| acy.total_cmp(&bcy))
-                .then_with(|| acz.total_cmp(&bcz))
-        });
+    type CellBoxGroup = ((i32, i32), Vec<CollisionBox>);
+    type MergedRcolGroup = ((i32, i32), [f64; 3], [f64; 3], Vec<CollisionBox>);
+    let mut by_sp: std::collections::BTreeMap<crate::collision::SurfaceProp, Vec<CellBoxGroup>> =
+        std::collections::BTreeMap::new();
+    for ((cell, sp), boxes) in grouped {
+        by_sp.entry(sp).or_default().push((cell, boxes));
+    }
+
+    let mut jobs = Vec::new();
+    const MAX_RCOL_MERGED_SPAN_HU: f64 = 8192.0;
+    for (sp, cells) in by_sp {
+        let mut merged_groups: Vec<MergedRcolGroup> = Vec::new();
+        for (cell, boxes) in cells {
+            let mut cmin = [f64::INFINITY; 3];
+            let mut cmax = [f64::NEG_INFINITY; 3];
+            for b in &boxes {
+                for a in 0..3 {
+                    cmin[a] = cmin[a].min(b.box_coords[a].min(b.box_coords[a + 3]));
+                    cmax[a] = cmax[a].max(b.box_coords[a].max(b.box_coords[a + 3]));
+                }
+            }
+            if boxes.len() < max_convex_pieces {
+                let mut target_idx: Option<usize> = None;
+                for (i, (_, gmin, gmax, gboxes)) in merged_groups.iter().enumerate() {
+                    if gboxes.len() + boxes.len() <= max_convex_pieces {
+                        let nmin = [gmin[0].min(cmin[0]), gmin[1].min(cmin[1]), gmin[2].min(cmin[2])];
+                        let nmax = [gmax[0].max(cmax[0]), gmax[1].max(cmax[1]), gmax[2].max(cmax[2])];
+                        if (nmax[0] - nmin[0]) <= MAX_RCOL_MERGED_SPAN_HU
+                            && (nmax[1] - nmin[1]) <= MAX_RCOL_MERGED_SPAN_HU
+                            && (nmax[2] - nmin[2]) <= MAX_RCOL_MERGED_SPAN_HU
+                        {
+                            target_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(i) = target_idx {
+                    let (_, gmin, gmax, gboxes) = &mut merged_groups[i];
+                    *gmin = [gmin[0].min(cmin[0]), gmin[1].min(cmin[1]), gmin[2].min(cmin[2])];
+                    *gmax = [gmax[0].max(cmax[0]), gmax[1].max(cmax[1]), gmax[2].max(cmax[2])];
+                    gboxes.extend(boxes);
+                } else {
+                    merged_groups.push((cell, cmin, cmax, boxes));
+                }
+            } else {
+                merged_groups.push((cell, cmin, cmax, boxes));
+            }
+        }
         let surf = sp.as_source_str();
-        let rx_tag = if rx < 0 { format!("m{}", rx.unsigned_abs()) } else { rx.to_string() };
-        let rz_tag = if rz < 0 { format!("m{}", rz.unsigned_abs()) } else { rz.to_string() };
-        for (idx, batch) in boxes.chunks(max_convex_pieces).enumerate() {
+        for ((rx, rz), _, _, mut boxes) in merged_groups {
+            boxes.sort_by(|a, b| {
+                let acx = a.box_coords[0] + a.box_coords[3];
+                let bcx = b.box_coords[0] + b.box_coords[3];
+                let acy = a.box_coords[1] + a.box_coords[4];
+                let bcy = b.box_coords[1] + b.box_coords[4];
+                let acz = a.box_coords[2] + a.box_coords[5];
+                let bcz = b.box_coords[2] + b.box_coords[5];
+                acx.total_cmp(&bcx)
+                    .then_with(|| acy.total_cmp(&bcy))
+                    .then_with(|| acz.total_cmp(&bcz))
+            });
+            let rx_tag = if rx < 0 { format!("m{}", rx.unsigned_abs()) } else { rx.to_string() };
+            let rz_tag = if rz < 0 { format!("m{}", rz.unsigned_abs()) } else { rz.to_string() };
+            for (idx, batch) in boxes.chunks(max_convex_pieces).enumerate() {
+                jobs.push((rx_tag.clone(), rz_tag.clone(), surf, idx + 1, batch.to_vec()));
+            }
+        }
+    }
+
+    use rayon::prelude::*;
+    let artifacts: Result<Vec<CompiledChunkArtifact>, String> = jobs
+        .into_par_iter()
+        .map(|(rx_tag, rz_tag, surf, batch_idx, batch)| {
             let mut bmin = [f64::INFINITY; 3];
             let mut bmax = [f64::NEG_INFINITY; 3];
-            for b in batch {
+            for b in &batch {
                 for a in 0..3 {
                     bmin[a] = bmin[a].min(b.box_coords[a].min(b.box_coords[a + 3]));
                     bmax[a] = bmax[a].max(b.box_coords[a].max(b.box_coords[a + 3]));
@@ -736,7 +841,7 @@ pub fn emit_regional_collision_artifacts(
                 (bmin[1] + bmax[1]) * 0.5,
                 (bmin[2] + bmax[2]) * 0.5,
             ];
-            let col_stem = format!("{}_{}_{}_{}_{}", ref_prefix, rx_tag, rz_tag, surf, idx + 1);
+            let col_stem = format!("{}_{}_{}_{}_{}", ref_prefix, rx_tag, rz_tag, surf, batch_idx);
             let col_phys_name = format!("{}_phys.smd", col_stem);
             let col_phys_path = out_dir.join(&col_phys_name);
             let refs: Vec<&CollisionBox> = batch.iter().collect();
@@ -752,7 +857,7 @@ pub fn emit_regional_collision_artifacts(
                 max_convex_pieces,
             )?;
             let mdl_rel = format!("models/{}/{}.mdl", clean_cat, col_stem);
-            artifacts.push(CompiledChunkArtifact {
+            Ok(CompiledChunkArtifact {
                 chunk_name: col_stem,
                 origin_source: origin,
                 qc_path: PathBuf::new(),
@@ -762,15 +867,15 @@ pub fn emit_regional_collision_artifacts(
                 foliage_qc_path: None,
                 foliage_model_rel_path: None,
                 extra_collision_models: vec![(col_qc_path, mdl_rel)],
-                extra_collision_boxes: vec![batch.to_vec()],
+                extra_collision_boxes: vec![batch],
                 primary_collision_boxes: Vec::new(),
                 overflow_boxes: Vec::new(),
                 fallback_vmf_brushes: false,
-            });
-        }
-    }
+            })
+        })
+        .collect();
 
-    Ok(artifacts)
+    artifacts
 }
 
 pub(crate) fn write_dummy_collision_ref_smd(smd_path: &Path) -> Result<(), String> {

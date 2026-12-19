@@ -190,7 +190,7 @@ pub fn skybox_name_for_map(map_name: &str, style: &str) -> String {
     format!("mcgm_{}_{:04x}_{}_v4", short_map, hash & 0xFFFF, style_tag)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn generate_minecraft_skybox(style: &str, out_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     generate_minecraft_skybox_with_options(style, out_dir, 512, "mc_sky3_")
 }
@@ -203,7 +203,7 @@ pub fn generate_minecraft_skybox_named(
     generate_minecraft_skybox_with_name(style, out_dir, 512, sky_name)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn generate_minecraft_skybox_with_options(
     style: &str,
     out_dir: &Path,

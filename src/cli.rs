@@ -436,6 +436,7 @@ impl CliArgs {
         }
     }
 
+    #[cfg(test)]
     pub fn effective_mc_physics(&self) -> bool {
         if self.no_mc_physics {
             false
@@ -497,6 +498,7 @@ impl CliArgs {
         "mc_export".to_string()
     }
 
+    #[cfg(test)]
     pub fn effective_name(&self) -> String {
         self.effective_name_for_world(self.world.as_deref())
     }
@@ -516,6 +518,7 @@ impl CliArgs {
         }
     }
 
+    #[cfg(test)]
     pub fn effective_map(&self) -> String {
         self.effective_map_for_world(self.world.as_deref())
     }

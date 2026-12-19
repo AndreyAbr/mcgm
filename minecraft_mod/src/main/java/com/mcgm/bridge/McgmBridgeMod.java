@@ -32,8 +32,6 @@ import java.util.concurrent.CompletableFuture;
  */
 public class McgmBridgeMod implements ClientModInitializer {
 
-    public static final String MOD_ID = "mcgm-bridge";
-
     private static KeyBinding keyPos1;
     private static KeyBinding keyPos2;
     private static KeyBinding keyExportScreen;

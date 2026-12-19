@@ -59,9 +59,21 @@ impl CatalogBlockEntry {
         if query_lower.is_empty() {
             return true;
         }
-        self.id.to_lowercase().contains(query_lower)
-            || self.name_ru.to_lowercase().contains(query_lower)
+        if query_lower.is_ascii() {
+            let q = query_lower.as_bytes();
+            let contains_ascii_ci = |haystack: &str| -> bool {
+                let h = haystack.as_bytes();
+                h.len() >= q.len() && h.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q))
+            };
+            if contains_ascii_ci(&self.id) || contains_ascii_ci(&self.name_en) {
+                return true;
+            }
+        } else if self.id.to_lowercase().contains(query_lower)
             || self.name_en.to_lowercase().contains(query_lower)
+        {
+            return true;
+        }
+        self.name_ru.to_lowercase().contains(query_lower)
     }
 }
 
@@ -414,13 +426,13 @@ fn scan_jar_into_catalog(
     let mut tex_candidates: Vec<(String, String)> = Vec::new();
 
     for i in 0..zip.len() {
-        let Ok(entry) = zip.by_index(i) else {
+        let Some(name_ref) = zip.name_for_index(i) else {
             continue;
         };
-        let name = entry.name().to_string();
-        if !name.starts_with("assets/") {
+        if !name_ref.starts_with("assets/") {
             continue;
         }
+        let name = name_ref.to_string();
         let parts: Vec<&str> = name.split('/').collect();
         if parts.len() < 4 {
             continue;

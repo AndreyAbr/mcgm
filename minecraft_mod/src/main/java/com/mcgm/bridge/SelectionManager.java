@@ -19,7 +19,14 @@ public class SelectionManager {
     private RegistryKey<World> selectionDimension = null;
     private BlockPos cachedMinPos = null;
     private BlockPos cachedMaxPos = null;
-    private String cachedDimText = "Pos 1 (Waiting for Pos 2)";
+    private String cachedDimText = "No selection";
+
+    public record SelectionSnapshot(
+        boolean hasBoth,
+        int minX, int minY, int minZ,
+        int maxX, int maxY, int maxZ,
+        String dimText
+    ) {}
 
     public static SelectionManager getInstance() {
         return INSTANCE;
@@ -77,6 +84,21 @@ public class SelectionManager {
         recomputeCache();
     }
 
+    public synchronized SelectionSnapshot getRenderSnapshot(RegistryKey<World> worldKey) {
+        if (cachedMinPos == null || cachedMaxPos == null) {
+            return null;
+        }
+        if (selectionDimension != null && worldKey != null && !selectionDimension.equals(worldKey)) {
+            return null;
+        }
+        return new SelectionSnapshot(
+            pos1 != null && pos2 != null,
+            cachedMinPos.getX(), cachedMinPos.getY(), cachedMinPos.getZ(),
+            cachedMaxPos.getX(), cachedMaxPos.getY(), cachedMaxPos.getZ(),
+            cachedDimText
+        );
+    }
+
     public synchronized void clear() {
         this.pos1 = null;
         this.pos2 = null;
@@ -90,10 +112,6 @@ public class SelectionManager {
 
     public synchronized boolean matchesDimension(RegistryKey<World> worldKey) {
         return selectionDimension == null || worldKey == null || selectionDimension.equals(worldKey);
-    }
-
-    public synchronized boolean hasSelection() {
-        return pos1 != null || pos2 != null;
     }
 
     public synchronized BlockPos getMinPos() {
@@ -157,7 +175,7 @@ public class SelectionManager {
         notifyPos(client, "Pos 2", pos, false, true);
     }
 
-    public void setPos1FromPlayer(MinecraftClient client) {
+    public synchronized void setPos1FromPlayer(MinecraftClient client) {
         if (client.player == null) return;
         BlockPos target = getTargetBlock(client);
         boolean fromCrosshair = (target != null);
@@ -169,7 +187,7 @@ public class SelectionManager {
         notifyPos(client, "Pos 1", target, fromCrosshair, false);
     }
 
-    public void setPos2FromPlayer(MinecraftClient client) {
+    public synchronized void setPos2FromPlayer(MinecraftClient client) {
         if (client.player == null) return;
         BlockPos target = getTargetBlock(client);
         boolean fromCrosshair = (target != null);

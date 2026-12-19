@@ -1,6 +1,6 @@
-use super::{local_range, plan_region, visit_region_chunks};
+use super::{local_range, plan_region, visit_region_chunks_opts, SectionBlocks};
 use crate::PipelineOptions;
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 #[derive(serde::Serialize)]
@@ -112,12 +112,13 @@ pub fn analyze(opts: &PipelineOptions) -> Result<Report, String> {
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
     };
-    let mut states = BTreeSet::new();
+    let mut states = HashSet::new();
+    let mut used: Vec<bool> = Vec::new();
     for path in plan.mca_paths {
         if cancelled() {
             break;
         }
-        visit_region_chunks(&path, c, &mut report.issues, |chunk| {
+        visit_region_chunks_opts(&path, c, false, &mut report.issues, |chunk| {
             if cancelled() {
                 return false;
             }
@@ -129,22 +130,35 @@ pub fn analyze(opts: &PipelineOptions) -> Result<Report, String> {
                 .count();
             let xs = local_range(c.min_x, c.max_x, chunk.chunk_x);
             let zs = local_range(c.min_z, c.max_z, chunk.chunk_z);
-            let mut used = vec![false; chunk.local_palette.len()];
+            used.clear();
+            used.resize(chunk.local_palette.len(), false);
             for section in chunk.sections {
-                for y in local_range(c.min_y, c.max_y, section.sec_y) {
-                    for z in zs.clone() {
-                        let start = y * 256 + z * 16;
-                        for &id in &section.block_indices[start + xs.start..start + xs.end] {
-                            let i = id as usize;
-                            if !chunk.local_palette[i].is_air {
-                                report.blocks += 1;
-                                used[i] = true;
+                match section.block_indices {
+                    SectionBlocks::Uniform(id) => {
+                        let i = id as usize;
+                        if !chunk.local_palette[i].is_air {
+                            let y_cnt = local_range(c.min_y, c.max_y, section.sec_y).len();
+                            report.blocks += y_cnt * zs.len() * xs.len();
+                            used[i] = true;
+                        }
+                    }
+                    SectionBlocks::Dense(block_indices) => {
+                        for y in local_range(c.min_y, c.max_y, section.sec_y) {
+                            for z in zs.clone() {
+                                let start = y * 256 + z * 16;
+                                for &id in &block_indices[start + xs.start..start + xs.end] {
+                                    let i = id as usize;
+                                    if !chunk.local_palette[i].is_air {
+                                        report.blocks += 1;
+                                        used[i] = true;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            for (state, seen) in chunk.local_palette.into_iter().zip(used) {
+            for (state, &seen) in chunk.local_palette.into_iter().zip(used.iter()) {
                 if seen {
                     states.insert(state.canonical_key);
                 }

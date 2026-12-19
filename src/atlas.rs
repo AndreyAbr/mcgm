@@ -33,12 +33,7 @@ pub fn atomic_rename_replace(tmp: &Path, dst: &Path) -> Result<(), String> {
     match std::fs::rename(tmp, dst) {
         Ok(()) => Ok(()),
         Err(first_err) => {
-            if dst.exists() {
-                let _ = std::fs::remove_file(dst);
-                if std::fs::rename(tmp, dst).is_ok() {
-                    return Ok(());
-                }
-            }
+            // A failed replace must leave the last successfully published file intact.
             let _ = std::fs::remove_file(tmp);
             Err(first_err.to_string())
         }
@@ -348,12 +343,14 @@ impl TextureAtlas {
         if let Some(&r) = self.rects.get(key) {
             return r;
         }
-        let untinted = TexRequestKey {
-            tex_ref: key.tex_ref.clone(),
-            tint_rgb: None,
-        };
-        if let Some(&r) = self.rects.get(&untinted) {
-            return r;
+        if key.tint_rgb.is_some() {
+            let untinted = TexRequestKey {
+                tex_ref: key.tex_ref.clone(),
+                tint_rgb: None,
+            };
+            if let Some(&r) = self.rects.get(&untinted) {
+                return r;
+            }
         }
         let missing = TexRequestKey {
             tex_ref: "minecraft:block/__missing__".to_string(),
@@ -848,8 +845,12 @@ pub fn build_texture_atlas(
                 .unwrap_or_else(build_missing_texture_image);
 
             let (w, h) = raw_img.dimensions();
-            if w == 0 || h == 0 {
+            let (bucket, is_gray) = if w == 0 || h == 0 {
                 raw_img = build_missing_texture_image();
+                (
+                    classify_texture_bucket(&tex_ref, &raw_img),
+                    is_grayscale_image(&raw_img),
+                )
             } else {
                 // Composite shulker base tabs (y=44..48) under transparent lid crenellation
                 // notches (y=24..28) before resizing / bleeding / opaque alpha fill.
@@ -872,17 +873,24 @@ pub fn build_texture_atlas(
                     }
                 }
 
+                let mut tmp_downscaled: Option<RgbaImage> = None;
                 if w > 128 || h > 128 {
                     let max_dim = w.max(h) as f32;
                     let scale = 128.0 / max_dim;
                     let nw = ((w as f32 * scale).round() as u32).max(1);
                     let nh = ((h as f32 * scale).round() as u32).max(1);
-                    raw_img = image::imageops::resize(
+                    tmp_downscaled = Some(image::imageops::resize(
                         &raw_img,
                         nw,
                         nh,
                         image::imageops::FilterType::Nearest,
-                    );
+                    ));
+                }
+                let sample = tmp_downscaled.as_ref().unwrap_or(&raw_img);
+                let bucket = classify_texture_bucket(&tex_ref, sample);
+                let is_gray = is_grayscale_image(sample);
+                if let Some(down) = tmp_downscaled {
+                    raw_img = down;
                 } else if tile_upscale > 1 && w <= 32 && h <= 32 {
                     let nw = (w * tile_upscale).min(128);
                     let nh = (h * tile_upscale).min(128);
@@ -900,10 +908,8 @@ pub fn build_texture_atlas(
                         image::imageops::FilterType::Nearest,
                     );
                 }
-            }
-
-            let bucket = classify_texture_bucket(&tex_ref, &raw_img);
-            let is_gray = is_grayscale_image(&raw_img);
+                (bucket, is_gray)
+            };
             (tex_ref, (raw_img, bucket, is_gray))
         })
         .collect();
@@ -973,15 +979,9 @@ pub fn build_texture_atlas(
                 // Bleed visible RGB into any alpha==0 pixels (e.g. 64x64 entity UV sheets)
                 // before forcing opaque alpha so UV island borders inherit neighbor colors
                 // instead of solid black.
-                if raw_img.as_raw().as_chunks::<4>().0.iter().any(|px| px[3] == 0) {
-                    bleed_transparent_rgb(&mut raw_img);
-                }
+                bleed_transparent_rgb(&mut raw_img);
                 for px in raw_img.as_mut().as_chunks_mut::<4>().0 {
                     px[3] = 255;
-                }
-            } else if *bucket == RenderBucket::TerrainLeaves {
-                if raw_img.as_raw().as_chunks::<4>().0.iter().any(|px| px[3] == 0) {
-                    bleed_transparent_rgb(&mut raw_img);
                 }
             } else {
                 // Bleed adjacent visible RGB into alpha==0 pixels to prevent dark halos
@@ -995,6 +995,9 @@ pub fn build_texture_atlas(
             }
         })
         .collect();
+
+    drop(base_map);
+    drop(composite_refs);
 
     // Estimate atlas dimension via shelf packing
     let tile_sizes: Vec<(u32, u32)> = tiles
@@ -1087,31 +1090,41 @@ pub fn build_texture_atlas(
     }
 }
 
+pub fn apply_fast_leaves_alpha_in_place(
+    img: &mut RgbaImage,
+    rects: &HashMap<TexRequestKey, UvRect>,
+    width: u32,
+    height: u32,
+) {
+    let aw = width as f32;
+    let ah = height as f32;
+    for rect in rects.values() {
+        if rect.bucket != RenderBucket::TerrainLeaves {
+            continue;
+        }
+        let x0 = (rect.u_min * aw).floor().max(0.0) as u32;
+        let x1 = (rect.u_max * aw).ceil().min(aw) as u32;
+        let y0 = ((1.0 - rect.v_top) * ah).floor().max(0.0) as u32;
+        let y1 = ((1.0 - rect.v_bot) * ah).ceil().min(ah) as u32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let p = img.get_pixel_mut(px, py);
+                p[3] = 255;
+            }
+        }
+    }
+}
+
 /// Builds a dedicated foliage atlas image for `terrain_leaves` VTF with mipmaps.
 /// - In `Fancy` mode, keeps crisp alpha (with RGB already dilated into transparent pixels)
 ///   for alpha-coverage mipmaps without dark borders.
 /// - In `Fast` mode, forces leaf pixels opaque (`alpha = 255`) using dilated RGB to eliminate
 ///   distant alpha-test shimmer and overdraw.
+#[cfg(test)]
 pub fn build_leaves_atlas_image(atlas: &TextureAtlas, quality: FoliageQuality) -> RgbaImage {
     let mut img = atlas.image.clone();
-    let aw = atlas.width as f32;
-    let ah = atlas.height as f32;
     if quality == FoliageQuality::Fast {
-        for rect in atlas.rects.values() {
-            if rect.bucket != RenderBucket::TerrainLeaves {
-                continue;
-            }
-            let x0 = (rect.u_min * aw).floor().max(0.0) as u32;
-            let x1 = (rect.u_max * aw).ceil().min(aw) as u32;
-            let y0 = ((1.0 - rect.v_top) * ah).floor().max(0.0) as u32;
-            let y1 = ((1.0 - rect.v_bot) * ah).ceil().min(ah) as u32;
-            for py in y0..y1 {
-                for px in x0..x1 {
-                    let p = img.get_pixel_mut(px, py);
-                    p[3] = 255;
-                }
-            }
-        }
+        apply_fast_leaves_alpha_in_place(&mut img, &atlas.rects, atlas.width, atlas.height);
     }
     img
 }
@@ -1124,36 +1137,42 @@ pub fn apply_visual_grade(img: &mut RgbaImage, brightness: f32, saturation: f32)
     if (br - 1.0).abs() < 1e-3 && (sat - 1.0).abs() < 1e-3 {
         return;
     }
-    for px in img.pixels_mut() {
-        if px[3] == 0 {
-            continue;
-        }
-        let mut r = px[0] as f32 / 255.0;
-        let mut g = px[1] as f32 / 255.0;
-        let mut b = px[2] as f32 / 255.0;
-
-        // Soft highlight shoulder prevents harsh clipping on snow/white concrete when br > 1.0
-        if br > 1.0 {
-            let boost = br - 1.0;
-            r = (r + (1.0 - r) * r * boost).clamp(0.0, 1.0);
-            g = (g + (1.0 - g) * g * boost).clamp(0.0, 1.0);
-            b = (b + (1.0 - b) * b * boost).clamp(0.0, 1.0);
-        } else {
-            r = (r * br).clamp(0.0, 1.0);
-            g = (g * br).clamp(0.0, 1.0);
-            b = (b * br).clamp(0.0, 1.0);
-        }
-
-        // Rec.709 luminance saturation adjustment
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        r = (luma + (r - luma) * sat).clamp(0.0, 1.0);
-        g = (luma + (g - luma) * sat).clamp(0.0, 1.0);
-        b = (luma + (b - luma) * sat).clamp(0.0, 1.0);
-
-        px[0] = (r * 255.0).round() as u8;
-        px[1] = (g * 255.0).round() as u8;
-        px[2] = (b * 255.0).round() as u8;
+    let row_bytes = (img.width() as usize) * 4;
+    if row_bytes == 0 {
+        return;
     }
+    img.as_mut().par_chunks_mut(row_bytes).for_each(|row| {
+        for px in row.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                continue;
+            }
+            let mut r = px[0] as f32 / 255.0;
+            let mut g = px[1] as f32 / 255.0;
+            let mut b = px[2] as f32 / 255.0;
+
+            // Soft highlight shoulder prevents harsh clipping on snow/white concrete when br > 1.0
+            if br > 1.0 {
+                let boost = br - 1.0;
+                r = (r + (1.0 - r) * r * boost).clamp(0.0, 1.0);
+                g = (g + (1.0 - g) * g * boost).clamp(0.0, 1.0);
+                b = (b + (1.0 - b) * b * boost).clamp(0.0, 1.0);
+            } else {
+                r = (r * br).clamp(0.0, 1.0);
+                g = (g * br).clamp(0.0, 1.0);
+                b = (b * br).clamp(0.0, 1.0);
+            }
+
+            // Rec.709 luminance saturation adjustment
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            r = (luma + (r - luma) * sat).clamp(0.0, 1.0);
+            g = (luma + (g - luma) * sat).clamp(0.0, 1.0);
+            b = (luma + (b - luma) * sat).clamp(0.0, 1.0);
+
+            px[0] = (r * 255.0).round() as u8;
+            px[1] = (g * 255.0).round() as u8;
+            px[2] = (b * 255.0).round() as u8;
+        }
+    });
 }
 
 fn try_shelf_pack(sizes: &[(u32, u32)], max_w: u32, max_h: u32) -> Option<Vec<(u32, u32)>> {
@@ -1563,6 +1582,7 @@ pub(crate) struct BitmapGlyph {
     pub(crate) content_width: u32,
 }
 
+#[derive(Default)]
 pub struct FontRenderer {
     pub(crate) glyphs: HashMap<char, BitmapGlyph>,
 }

@@ -29,16 +29,57 @@ local ATMO = {
     _Loaded = true,
     Maps = (prev and prev.Maps) or {},
     ActiveMap = nil,
+    _CheckedMap = nil,
     SkyMats = {},
+    SkyMatSets = {},
     _CaveBlend = 0,
+    _CaveBlendFrame = -1,
+    _FogFrame = -1,
+    _FogEnabled = nil,
+    _FogCfg = nil,
+    _FogMode = nil,
     _RuntimeWater = false,
 }
 _G.MCGM_ATMOSPHERE = ATMO
+
+local cvar_sv_skyname = GetConVar("sv_skyname")
+local DEFAULT_FOG_COLOR = { 188, 214, 255 }
+
+local _hasSkyboxEditor = false
+local _hasEnvSkypaint = false
+local _nextEntSync = 0
+
+local function SyncAtmosphereEntities()
+    _hasSkyboxEditor = #ents.FindByClass("sent_skybox_editor") > 0
+    _hasEnvSkypaint = #ents.FindByClass("env_skypaint") > 0
+    _nextEntSync = CurTime() + 1.0
+end
+
+hook.Add("OnEntityCreated", "MCGM_AtmoEntTrackAdd", function(ent)
+    if not IsValid(ent) then return end
+    local cls = ent:GetClass()
+    if cls == "sent_skybox_editor" then
+        _hasSkyboxEditor = true
+    elseif cls == "env_skypaint" then
+        _hasEnvSkypaint = true
+    end
+end)
+
+hook.Add("EntityRemoved", "MCGM_AtmoEntTrackRemove", function(ent)
+    if not IsValid(ent) then return end
+    local cls = ent:GetClass()
+    if cls == "sent_skybox_editor" or cls == "env_skypaint" then
+        _nextEntSync = 0
+    end
+end)
 
 function _G.MCGM_RegisterAtmosphereMap(mapName, data)
     if not isstring(mapName) or not istable(data) then return end
     local key = string.lower(mapName)
     ATMO.Maps[key] = data
+    if ATMO._CheckedMap == key then
+        ATMO._CheckedMap = nil
+    end
     if string.lower(game.GetMap() or "") == key then
         ATMO.ActiveMap = data
     end
@@ -52,8 +93,13 @@ local function LoadCurrentAtmosphereConfig()
     end
     if ATMO.Maps[curMap] then
         ATMO.ActiveMap = ATMO.Maps[curMap]
+        ATMO._CheckedMap = curMap
         return ATMO.ActiveMap
     end
+    if ATMO._CheckedMap == curMap then
+        return nil
+    end
+    ATMO._CheckedMap = curMap
     local path = "mcgm_atmosphere/" .. curMap .. ".lua"
     if file.Exists(path, "LUA") then
         include(path)
@@ -68,6 +114,21 @@ end
 
 LoadCurrentAtmosphereConfig()
 
+hook.Add("InitPostEntity", "MCGM_AtmoMapInit", function()
+    ATMO._CheckedMap = nil
+    ATMO._CaveBlendFrame = -1
+    ATMO._FogFrame = -1
+    SyncAtmosphereEntities()
+    LoadCurrentAtmosphereConfig()
+end)
+
+hook.Add("ShutDown", "MCGM_AtmoMapReset", function()
+    ATMO._CheckedMap = nil
+    ATMO.ActiveMap = nil
+    ATMO._CaveBlendFrame = -1
+    ATMO._FogFrame = -1
+end)
+
 local function SampleSkyRoofZ(cfg, x, y)
     local sr = cfg and cfg.sky_roof
     if not sr or not sr.h then return nil end
@@ -81,6 +142,12 @@ local function SampleSkyRoofZ(cfg, x, y)
 end
 
 local function UpdateCaveBlend(cfg)
+    local fn = FrameNumber()
+    if ATMO._CaveBlendFrame == fn then
+        return ATMO._CaveBlend or 0
+    end
+    ATMO._CaveBlendFrame = fn
+
     local ply = LocalPlayer()
     if not IsValid(ply) then
         ATMO._CaveBlend = 0
@@ -113,7 +180,7 @@ local function ResolveFogParams(cfg, mode)
     if ovDens >= 0 then maxDens = math.Clamp(ovDens, 0, 1) end
     if endDist <= startDist + 10 then endDist = startDist + 10 end
 
-    local col = cfg.fog_color or { 188, 214, 255 }
+    local col = cfg.fog_color or DEFAULT_FOG_COLOR
     local r, g, b = col[1] or 188, col[2] or 214, col[3] or 255
     local cb = UpdateCaveBlend(cfg)
     if cb > 0.005 then
@@ -128,9 +195,16 @@ local function ResolveFogParams(cfg, mode)
 end
 
 local function ResolveActiveFog()
+    local fn = FrameNumber()
+    if ATMO._FogFrame == fn then
+        return ATMO._FogEnabled, ATMO._FogCfg, ATMO._FogMode
+    end
+    ATMO._FogFrame = fn
+
     local cfg = ATMO.ActiveMap or LoadCurrentAtmosphereConfig()
     if not cfg then
         ATMO._RuntimeWater = false
+        ATMO._FogEnabled, ATMO._FogCfg, ATMO._FogMode = nil, nil, nil
         return nil
     end
 
@@ -138,10 +212,12 @@ local function ResolveActiveFog()
     if IsValid(ply) and ply:WaterLevel() >= 3 then
         -- Preserve native Source underwater fog
         ATMO._RuntimeWater = false
+        ATMO._FogEnabled, ATMO._FogCfg, ATMO._FogMode = nil, nil, nil
         return nil
     end
     if IsValid(ply) and _G.MCGM_PHYSICS and _G.MCGM_PHYSICS.IsEyesInWater and _G.MCGM_PHYSICS.IsEyesInWater(ply) then
         ATMO._RuntimeWater = true
+        ATMO._FogEnabled, ATMO._FogCfg, ATMO._FogMode = true, cfg, "water"
         return true, cfg, "water"
     end
     ATMO._RuntimeWater = false
@@ -149,15 +225,12 @@ local function ResolveActiveFog()
     local cv = cvar_fog:GetInt()
     if cv == 2 then
         -- Native env_fog_controller only (A/B diagnostic mode)
+        ATMO._FogEnabled, ATMO._FogCfg, ATMO._FogMode = nil, nil, nil
         return nil
     end
-    if cv == 0 then
-        return false, cfg, "normal"
-    end
-    if cv == 1 or cv == 3 then
-        return true, cfg, "normal"
-    end
-    return cfg.enabled == true, cfg, "normal"
+    local enabled = (cv == 0) and false or ((cv == 1 or cv == 3) and true or (cfg.enabled == true))
+    ATMO._FogEnabled, ATMO._FogCfg, ATMO._FogMode = enabled, cfg, "normal"
+    return enabled, cfg, "normal"
 end
 
 hook.Add("SetupWorldFog", "MCGM_AtmosphericWorldFog", function()
@@ -197,66 +270,79 @@ hook.Add("SetupSkyboxFog", "MCGM_AtmosphericSkyboxFog", function(skyboxScale)
     return true
 end)
 
--- Source skybox face geometry in world coordinates centered on camera (0,0,0)
+-- Source skybox face geometry in world coordinates centered on camera (0,0,0), pre-scaled by 256.
 -- Face orientation matches Source's +X=ft, -X=bk, +Y=lf, -Y=rt, +Z=up, -Z=dn convention.
-local E = 1.004
+local S_SKY = 256
+local E = 1.004 * S_SKY
 local SKY_FACES = {
-    { "ft", Vector(1, E, E),   Vector(1, -E, E),  Vector(1, -E, -E), Vector(1, E, -E) },
-    { "bk", Vector(-1, -E, E), Vector(-1, E, E),  Vector(-1, E, -E), Vector(-1, -E, -E) },
-    { "lf", Vector(-E, 1, E),  Vector(E, 1, E),   Vector(E, 1, -E),  Vector(-E, 1, -E) },
-    { "rt", Vector(E, -1, E),  Vector(-E, -1, E), Vector(-E, -1, -E), Vector(E, -1, -E) },
-    { "up", Vector(-E, E, 1),  Vector(-E, -E, 1), Vector(E, -E, 1),  Vector(E, E, 1) },
-    { "dn", Vector(E, E, -1),  Vector(E, -E, -1), Vector(-E, -E, -1), Vector(-E, E, -1) },
+    { "ft", Vector(S_SKY, E, E),   Vector(S_SKY, -E, E),  Vector(S_SKY, -E, -E), Vector(S_SKY, E, -E) },
+    { "bk", Vector(-S_SKY, -E, E), Vector(-S_SKY, E, E),  Vector(-S_SKY, E, -E), Vector(-S_SKY, -E, -E) },
+    { "lf", Vector(-E, S_SKY, E),  Vector(E, S_SKY, E),   Vector(E, S_SKY, -E),  Vector(-E, S_SKY, -E) },
+    { "rt", Vector(E, -S_SKY, E),  Vector(-E, -S_SKY, E), Vector(-E, -S_SKY, -E), Vector(E, -S_SKY, -E) },
+    { "up", Vector(-E, E, S_SKY),  Vector(-E, -E, S_SKY), Vector(E, -E, S_SKY),  Vector(E, E, S_SKY) },
+    { "dn", Vector(E, E, -S_SKY),  Vector(E, -E, -S_SKY), Vector(-E, -E, -S_SKY), Vector(-E, E, -S_SKY) },
 }
 
-local function GetSkyboxFaceMaterial(skyName, suffix)
-    local key = skyName .. suffix
-    local cached = ATMO.SkyMats[key]
-    if cached ~= nil then return cached end
-
-    local path = "skybox/" .. key
-    local mat = CreateMaterial("mcgm_skyguard_" .. key, "UnlitGeneric", {
-        ["$basetexture"] = path,
-        ["$nofog"] = 1,
-        ["$ignorez"] = 1,
-    })
-    ATMO.SkyMats[key] = mat
-    return mat
+local function GetSkyboxFaceMaterials(skyName)
+    local set = ATMO.SkyMatSets[skyName]
+    if set then return set end
+    set = {}
+    for i = 1, #SKY_FACES do
+        local suffix = SKY_FACES[i][1]
+        local key = skyName .. suffix
+        local mat = ATMO.SkyMats[key]
+        if mat == nil then
+            mat = CreateMaterial("mcgm_skyguard_" .. key, "UnlitGeneric", {
+                ["$basetexture"] = "skybox/" .. key,
+                ["$nofog"] = 1,
+                ["$ignorez"] = 1,
+            })
+            ATMO.SkyMats[key] = mat
+        end
+        set[i] = mat
+    end
+    ATMO.SkyMatSets[skyName] = set
+    return set
 end
 
 local function ShouldRunSkyboxGuard(cfg)
     if not cfg or not isstring(cfg.skyname) or cfg.skyname == "" then return false end
     if cvar_sky_guard:GetInt() <= 0 then return false end
+    if CurTime() >= _nextEntSync then
+        SyncAtmosphereEntities()
+    end
     -- Respect explicit user Skybox Editor tool entities if placed
-    if #ents.FindByClass("sent_skybox_editor") > 0 then return false end
+    if _hasSkyboxEditor then return false end
 
-    local cv = GetConVar("sv_skyname")
-    local actualSky = cv and string.lower(cv:GetString() or "") or ""
-    local expectedSky = string.lower(cfg.skyname)
+    if not cvar_sv_skyname then
+        cvar_sv_skyname = GetConVar("sv_skyname")
+    end
+    local actualSky = cvar_sv_skyname and string.lower(cvar_sv_skyname:GetString() or "") or ""
+    local expectedSky = cfg._skyLower
+    if not expectedSky then
+        expectedSky = string.lower(cfg.skyname)
+        cfg._skyLower = expectedSky
+    end
     if actualSky ~= expectedSky then
-        return true, actualSky
+        return true
     end
-    if #ents.FindByClass("env_skypaint") > 0 then
-        return true, actualSky
-    end
-    return false, actualSky
+    return _hasEnvSkypaint
 end
 
 hook.Add("PostDraw2DSkyBox", "MCGM_SkyboxGuard", function()
     local cfg = ATMO.ActiveMap or LoadCurrentAtmosphereConfig()
-    local active = ShouldRunSkyboxGuard(cfg)
-    if active then
-        local skyName = cfg.skyname
-        local S = 256
-        cam.Start3D(Vector(0, 0, 0), EyeAngles())
+    if not cfg then return end
+    if ShouldRunSkyboxGuard(cfg) then
+        local mats = GetSkyboxFaceMaterials(cfg.skyname)
+        cam.Start3D(vector_origin, EyeAngles())
         render.OverrideDepthEnable(true, false)
         render.SuppressEngineLighting(true)
         for i = 1, #SKY_FACES do
             local f = SKY_FACES[i]
-            local mat = GetSkyboxFaceMaterial(skyName, f[1])
+            local mat = mats[i]
             if mat then
                 render.SetMaterial(mat)
-                render.DrawQuad(f[2] * S, f[3] * S, f[4] * S, f[5] * S, color_white)
+                render.DrawQuad(f[2], f[3], f[4], f[5], color_white)
             end
         end
         render.SuppressEngineLighting(false)
@@ -264,7 +350,7 @@ hook.Add("PostDraw2DSkyBox", "MCGM_SkyboxGuard", function()
         cam.End3D()
     end
     local cb = ATMO._CaveBlend or 0
-    if cfg and cb > 0.05 then
+    if cb > 0.05 then
         cam.Start2D()
         surface.SetDrawColor(14, 16, 22, math.floor(255 * math.Clamp(cb, 0, 1)))
         surface.DrawRect(0, 0, ScrW(), ScrH())
@@ -297,7 +383,7 @@ function _G.MCGM_BuildFogDebugReport()
     local svSky = GetConVar("sv_skyname") and GetConVar("sv_skyname"):GetString() or "<unknown>"
     local skyPaintCount = #ents.FindByClass("env_skypaint")
     local fogCtrlCount = #ents.FindByClass("env_fog_controller")
-    local guardActive = cfg and select(1, ShouldRunSkyboxGuard(cfg)) or false
+    local guardActive = cfg and ShouldRunSkyboxGuard(cfg) or false
 
     local lines = {}
     local function add(s) lines[#lines + 1] = s end

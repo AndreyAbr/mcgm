@@ -17,6 +17,10 @@ end
 -- -1 = map default, 0 = off, 1 = static (low-spec friendly), 2 = animated drift
 local cvar_clouds = CreateClientConVar("mcgm_clouds_mode", "-1", true, false, "MCGM 3D clouds: -1=map default, 0=off, 1=static, 2=animated")
 local cvar_height_off = CreateClientConVar("mcgm_clouds_height_offset", "0", true, false, "Vertical offset (HU) for MCGM 3D cloud layer")
+local cv_clouds = cvar_clouds:GetInt()
+local cv_height_off = cvar_height_off:GetFloat()
+cvars.AddChangeCallback("mcgm_clouds_mode", function(_, _, n) cv_clouds = tonumber(n) or -1 end, "MCGM_CloudsCache")
+cvars.AddChangeCallback("mcgm_clouds_height_offset", function(_, _, n) cv_height_off = tonumber(n) or 0 end, "MCGM_CloudsCache")
 
 local prev = _G.MCGM_CLOUDS
 local CLOUDS = {
@@ -24,9 +28,16 @@ local CLOUDS = {
     _Loaded = true,
     Maps = (prev and prev.Maps) or {},
     ActiveMap = nil,
+    _CheckedMap = nil,
     Mesh = nil,
-    MeshKey = nil,
     MeshHalfWorld = 0,
+    _MeshS = nil,
+    _MeshHalfCells = nil,
+    _MeshR = nil,
+    _MeshG = nil,
+    _MeshB = nil,
+    _MeshAlpha = nil,
+    _MeshSmooth = nil,
 }
 if prev and prev.Mesh and prev.Mesh.Destroy then
     prev.Mesh:Destroy()
@@ -56,7 +67,11 @@ local CLOUD_MAT_FLAT = CreateMaterial("mcgm_volumetric_clouds_v4_flat", "UnlitGe
 function _G.MCGM_RegisterCloudMap(mapName, data)
     if not isstring(mapName) or not istable(data) then return end
     local key = string.lower(mapName)
+    data._modeLower = string.lower(tostring(data.mode or "animated"))
     CLOUDS.Maps[key] = data
+    if CLOUDS._CheckedMap == key then
+        CLOUDS._CheckedMap = nil
+    end
     if string.lower(game.GetMap() or "") == key then
         CLOUDS.ActiveMap = data
     end
@@ -70,8 +85,13 @@ local function LoadCurrentCloudConfig()
     end
     if CLOUDS.Maps[curMap] then
         CLOUDS.ActiveMap = CLOUDS.Maps[curMap]
+        CLOUDS._CheckedMap = curMap
         return CLOUDS.ActiveMap
     end
+    if CLOUDS._CheckedMap == curMap then
+        return nil
+    end
+    CLOUDS._CheckedMap = curMap
     local path = "mcgm_clouds/" .. curMap .. ".lua"
     if file.Exists(path, "LUA") then
         include(path)
@@ -86,13 +106,21 @@ end
 
 LoadCurrentCloudConfig()
 
+hook.Add("InitPostEntity", "MCGM_CloudsMapInit", function()
+    CLOUDS._CheckedMap = nil
+    LoadCurrentCloudConfig()
+end)
+
 local function ResolveCloudMode(cfg)
     if not cfg then return 0 end
-    local cv = cvar_clouds:GetInt()
-    if cv == 0 or cv == 1 or cv == 2 then
-        return cv
+    if cv_clouds == 0 or cv_clouds == 1 or cv_clouds == 2 then
+        return cv_clouds
     end
-    local def = string.lower(tostring(cfg.mode or "animated"))
+    local def = cfg._modeLower
+    if not def then
+        def = string.lower(tostring(cfg.mode or "animated"))
+        cfg._modeLower = def
+    end
     if def == "off" or def == "none" then return 0 end
     if def == "static" then return 1 end
     return 2
@@ -133,12 +161,21 @@ local function AddVertex(v, r, g, b, alpha, invTileWorld)
     mesh.AdvanceVertex()
 end
 
+local NIGHT_TOP = { 78, 92, 128 }
+local DAY_TOP = { 255, 255, 255 }
+local NIGHT_SIDEX = { 64, 76, 108 }
+local DAY_SIDEX = { 228, 236, 246 }
+local NIGHT_SIDEY = { 58, 70, 100 }
+local DAY_SIDEY = { 216, 226, 240 }
+local NIGHT_BOT = { 46, 56, 82 }
+local DAY_BOT = { 194, 206, 224 }
+
 local function ResolveCloudColors(cfg)
     local isNight = cfg.is_night == true
-    local cTop = cfg.cloud_top or (isNight and { 78, 92, 128 } or { 255, 255, 255 })
-    local cSideX = cfg.cloud_side_x or (isNight and { 64, 76, 108 } or { 228, 236, 246 })
-    local cSideY = cfg.cloud_side_y or (isNight and { 58, 70, 100 } or { 216, 226, 240 })
-    local cBot = cfg.cloud_bot or (isNight and { 46, 56, 82 } or { 194, 206, 224 })
+    local cTop = cfg.cloud_top or (isNight and NIGHT_TOP or DAY_TOP)
+    local cSideX = cfg.cloud_side_x or (isNight and NIGHT_SIDEX or DAY_SIDEX)
+    local cSideY = cfg.cloud_side_y or (isNight and NIGHT_SIDEY or DAY_SIDEY)
+    local cBot = cfg.cloud_bot or (isNight and NIGHT_BOT or DAY_BOT)
     local alpha = tonumber(cfg.cloud_alpha) or (isNight and 185 or 218)
     return cTop, cSideX, cSideY, cBot, alpha
 end
@@ -237,14 +274,29 @@ hook.Add("PostDrawTranslucentRenderables", "MCGM_VolumetricCloudsRender", functi
     local mat = useSmooth and CLOUD_MAT_SMOOTH or CLOUD_MAT_FLAT
 
     local isNight = cfg.is_night == true
-    local cTop = cfg.cloud_top or (isNight and { 78, 92, 128 } or { 255, 255, 255 })
-    local key = string.format("%g_%d_%d_%d_%d_%d_%s", S, halfCells, cTop[1], cTop[2], cTop[3], tonumber(cfg.cloud_alpha) or 0, tostring(useSmooth))
-    if not CLOUDS.Mesh or CLOUDS.MeshKey ~= key then
+    local cTop = cfg.cloud_top or (isNight and NIGHT_TOP or DAY_TOP)
+    local cR, cG, cB = cTop[1], cTop[2], cTop[3]
+    local cAlpha = tonumber(cfg.cloud_alpha) or 0
+    if not CLOUDS.Mesh
+        or CLOUDS._MeshS ~= S
+        or CLOUDS._MeshHalfCells ~= halfCells
+        or CLOUDS._MeshR ~= cR
+        or CLOUDS._MeshG ~= cG
+        or CLOUDS._MeshB ~= cB
+        or CLOUDS._MeshAlpha ~= cAlpha
+        or CLOUDS._MeshSmooth ~= useSmooth
+    then
         if CLOUDS.Mesh and CLOUDS.Mesh.Destroy then
             CLOUDS.Mesh:Destroy()
         end
         CLOUDS.Mesh, CLOUDS.MeshHalfWorld = BuildCloudMesh(cellSize, thickness, halfCells, cfg, mat)
-        CLOUDS.MeshKey = key
+        CLOUDS._MeshS = S
+        CLOUDS._MeshHalfCells = halfCells
+        CLOUDS._MeshR = cR
+        CLOUDS._MeshG = cG
+        CLOUDS._MeshB = cB
+        CLOUDS._MeshAlpha = cAlpha
+        CLOUDS._MeshSmooth = useSmooth
     end
 
     local eye = EyePos()
@@ -252,7 +304,7 @@ hook.Add("PostDrawTranslucentRenderables", "MCGM_VolumetricCloudsRender", functi
     -- Wrap mesh origin by full tileWorld period so world-space pattern is continuous with zero rebuilds
     local baseX = math.floor((eye.x + drift) / tileWorld + 0.5) * tileWorld - drift
     local baseY = math.floor(eye.y / tileWorld + 0.5) * tileWorld
-    local cloudZ = (tonumber(cfg.cloud_z) or 2800) + cvar_height_off:GetFloat()
+    local cloudZ = (tonumber(cfg.cloud_z) or 2800) + cv_height_off
 
     if useSmooth then
         local dz = math.abs(cloudZ - eye.z)
@@ -284,6 +336,8 @@ hook.Add("PostDrawTranslucentRenderables", "MCGM_VolumetricCloudsRender", functi
 end)
 
 hook.Add("ShutDown", "MCGM_VolumetricCloudsCleanup", function()
+    CLOUDS._CheckedMap = nil
+    CLOUDS.ActiveMap = nil
     if CLOUDS.Mesh and CLOUDS.Mesh.Destroy then
         CLOUDS.Mesh:Destroy()
         CLOUDS.Mesh = nil

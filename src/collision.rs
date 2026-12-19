@@ -167,7 +167,6 @@ pub fn classify_surface_prop(bs: &BlockState) -> SurfaceProp {
             | "dirt_path"
             | "farmland"
             | "mud"
-            | "muddy_mangrove_roots"
             | "clay"
             | "soul_sand"
             | "soul_soil"
@@ -328,7 +327,7 @@ pub enum SolidClass {
     PartialBox,
 }
 
-pub fn is_non_solid_foliage_carpet(short_name: &str) -> bool {
+fn is_non_solid_foliage_carpet(short_name: &str) -> bool {
     matches!(
         short_name,
         "leaf_litter"
@@ -935,22 +934,6 @@ pub fn block_local_collision_boxes(state: &BlockState) -> Vec<([f64; 6], &'stati
                 }
                 return out;
             }
-            if s.ends_with("_trapdoor") {
-                let open = state.prop("open") == Some("true");
-                if open {
-                    let b = match state.prop("facing").unwrap_or("north") {
-                        "south" => [0.0, 0.0, 0.0, 1.0, 1.0, 0.1875],
-                        "east" => [0.0, 0.0, 0.0, 0.1875, 1.0, 1.0],
-                        "west" => [0.8125, 0.0, 0.0, 1.0, 1.0, 1.0],
-                        _ => [0.0, 0.0, 0.8125, 1.0, 1.0, 1.0],
-                    };
-                    return vec![(b, "trapdoor", false)];
-                } else if state.prop("half") == Some("top") {
-                    return vec![([0.0, 0.8125, 0.0, 1.0, 1.0, 1.0], "trapdoor", false)];
-                } else {
-                    return vec![([0.0, 0.0, 0.0, 1.0, 0.1875, 1.0], "trapdoor", false)];
-                }
-            }
             if s.ends_with("_pane") || s == "iron_bars" {
                 let mut out = vec![([0.4375, 0.0, 0.4375, 0.5625, 1.0, 0.5625], "pane", false)];
                 if state.prop("north") == Some("true") {
@@ -975,7 +958,7 @@ pub fn block_local_collision_boxes(state: &BlockState) -> Vec<([f64; 6], &'stati
     }
 }
 
-pub fn surface_zone_kind(state: &BlockState) -> Option<&'static str> {
+fn surface_zone_kind(state: &BlockState) -> Option<&'static str> {
     let s = state.short_name();
     if s == "bubble_column" {
         return if state.prop("drag") == Some("true") {
@@ -1356,7 +1339,6 @@ pub fn build_world_collision_with_options(
     let mut any_fences = false;
     let mut any_water = false;
     let mut any_water_brush = false;
-    let mut any_non_brush_water = false;
     let mut any_lava = false;
     let mut any_partial = false;
     let mut any_hazard = false;
@@ -1463,8 +1445,6 @@ pub fn build_world_collision_with_options(
                 any_water = true;
                 if is_water_brush {
                     any_water_brush = true;
-                } else {
-                    any_non_brush_water = true;
                 }
             }
             if is_lava {
@@ -1525,9 +1505,6 @@ pub fn build_world_collision_with_options(
             } else if (sname == "campfire" || sname == "soul_campfire") && bs.prop("lit") != Some("false") {
                 any_hazard = true;
                 3
-            } else if sname == "magma_block" {
-                any_hazard = true;
-                4
             } else if sname == "cactus" {
                 any_hazard = true;
                 5
@@ -1673,43 +1650,6 @@ pub fn build_world_collision_with_options(
             });
     }
 
-    // Exposed solid voxel mask: mark exposed full-opaque voxels in parallel without a separate Vec<bool>
-    let shell_flags: Vec<u8> = (0..sy)
-        .into_par_iter()
-        .flat_map_iter(|gy| {
-            let y_base = gy * slice_sz;
-            let mut out = vec![0u8; slice_sz];
-            for gz in 0..sz {
-                let row = gz * sx;
-                for gx in 0..sx {
-                    let idx = y_base + row + gx;
-                    if (flags[idx] & FLAG_FULL_OPAQUE) == 0 {
-                        continue;
-                    }
-                    let enclosed = gx > 0
-                        && gx + 1 < sx
-                        && gy > 0
-                        && gy + 1 < sy
-                        && gz > 0
-                        && gz + 1 < sz
-                        && (flags[idx - 1] & FLAG_FULL_OPAQUE) != 0
-                        && (flags[idx + 1] & FLAG_FULL_OPAQUE) != 0
-                        && (flags[idx - sx] & FLAG_FULL_OPAQUE) != 0
-                        && (flags[idx + sx] & FLAG_FULL_OPAQUE) != 0
-                        && (flags[idx - slice_sz] & FLAG_FULL_OPAQUE) != 0
-                        && (flags[idx + slice_sz] & FLAG_FULL_OPAQUE) != 0;
-                    if !enclosed {
-                        out[row + gx] = FLAG_SHELL_OPAQUE;
-                    }
-                }
-            }
-            out
-        })
-        .collect();
-    for (f, sf) in flags.iter_mut().zip(shell_flags) {
-        *f |= sf;
-    }
-
     let is_top_walkable = |gx0: usize, gx1: usize, top_gy: usize, gz0: usize, gz1: usize| -> bool {
         if top_gy >= sy {
             return true;
@@ -1754,8 +1694,52 @@ pub fn build_world_collision_with_options(
             let mut hazards = Vec::new();
             let mut local_mask = vec![false; cw * sy * cd];
 
-            let mut extract_greedy_flag = |flag_bit: u8, block_class: &'static str, is_opaque_roof: bool| {
+            // Single fast pass to discover which SurfaceProps exist in this chunk for each category.
+            let mut chunk_opaque_sp = 0u16;
+            let mut chunk_leaves_sp = 0u16;
+            let mut chunk_glass_sp = 0u16;
+            let mut chunk_wall_sp = 0u16;
+            let mut chunk_fence_sp = 0u16;
+            let mut wf_min_gy = sy;
+            let mut wf_max_gy = 0usize;
+            for gy in 0..sy {
+                let y_off = gy * slice_sz;
+                for lz in 0..cd {
+                    let src_off = y_off + (z0 + lz) * sx + x0;
+                    for lx in 0..cw {
+                        let f = flags[src_off + lx];
+                        let sp_bit = 1u16 << (pal_meta[grid.blocks[src_off + lx] as usize].surface_prop as usize);
+                        if (f & FLAG_FULL_OPAQUE) != 0 {
+                            chunk_opaque_sp |= sp_bit;
+                        } else if (f & FLAG_LEAVES) != 0 {
+                            chunk_leaves_sp |= sp_bit;
+                        } else if (f & FLAG_GLASS_CUBE) != 0 {
+                            chunk_glass_sp |= sp_bit;
+                        } else if any_walls || any_fences {
+                            let wk = pal_meta[grid.blocks[src_off + lx] as usize].wall_fence_kind;
+                            if wk == 1 {
+                                chunk_wall_sp |= sp_bit;
+                                wf_min_gy = wf_min_gy.min(gy);
+                                wf_max_gy = wf_max_gy.max(gy);
+                            } else if wk == 2 {
+                                chunk_fence_sp |= sp_bit;
+                                wf_min_gy = wf_min_gy.min(gy);
+                                wf_max_gy = wf_max_gy.max(gy);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut extract_greedy_flag = |flag_bit: u8, sp_mask: u16, block_class: &'static str, is_opaque_roof: bool| {
+                if sp_mask == 0 {
+                    return;
+                }
+                let is_shell = flag_bit == FLAG_SHELL_OPAQUE;
                 for sp in SurfaceProp::ALL {
+                    if (sp_mask & (1u16 << (sp as usize))) == 0 {
+                        continue;
+                    }
                     let mut any_bit = false;
                     for gy in 0..sy {
                         for lz in 0..cd {
@@ -1763,8 +1747,26 @@ pub fn build_world_collision_with_options(
                             let src_off = (gy * sz + gz) * sx + x0;
                             let dst_off = (gy * cd + lz) * cw;
                             for lx in 0..cw {
-                                let hit = (flags[src_off + lx] & flag_bit) != 0
-                                    && pal_meta[grid.blocks[src_off + lx] as usize].surface_prop == sp;
+                                let idx = src_off + lx;
+                                let hit = if is_shell {
+                                    (flags[idx] & FLAG_FULL_OPAQUE) != 0
+                                        && pal_meta[grid.blocks[idx] as usize].surface_prop == sp
+                                        && !(x0 + lx > 0
+                                            && x0 + lx + 1 < sx
+                                            && gy > 0
+                                            && gy + 1 < sy
+                                            && gz > 0
+                                            && gz + 1 < sz
+                                            && (flags[idx - 1] & FLAG_FULL_OPAQUE) != 0
+                                            && (flags[idx + 1] & FLAG_FULL_OPAQUE) != 0
+                                            && (flags[idx - sx] & FLAG_FULL_OPAQUE) != 0
+                                            && (flags[idx + sx] & FLAG_FULL_OPAQUE) != 0
+                                            && (flags[idx - slice_sz] & FLAG_FULL_OPAQUE) != 0
+                                            && (flags[idx + slice_sz] & FLAG_FULL_OPAQUE) != 0)
+                                } else {
+                                    (flags[idx] & flag_bit) != 0
+                                        && pal_meta[grid.blocks[idx] as usize].surface_prop == sp
+                                };
                                 local_mask[dst_off + lx] = hit;
                                 any_bit |= hit;
                             }
@@ -1803,12 +1805,12 @@ pub fn build_world_collision_with_options(
                 }
             };
 
-            extract_greedy_flag(FLAG_SHELL_OPAQUE, "full", true);
+            extract_greedy_flag(FLAG_SHELL_OPAQUE, chunk_opaque_sp, "full", true);
             if any_leaves {
-                extract_greedy_flag(FLAG_LEAVES, "leaves", false);
+                extract_greedy_flag(FLAG_LEAVES, chunk_leaves_sp, "leaves", false);
             }
             if any_glass {
-                extract_greedy_flag(FLAG_GLASS_CUBE, "glass", false);
+                extract_greedy_flag(FLAG_GLASS_CUBE, chunk_glass_sp, "glass", false);
             }
             if seal_cut_boundaries && sy > 0 {
                 let mut seal_mask = vec![false; cw * cd];
@@ -1818,7 +1820,7 @@ pub fn build_world_collision_with_options(
                     let src_off = gz * sx + x0;
                     for lx in 0..cw {
                         let f = flags[src_off + lx];
-                        if (f & (FLAG_SHELL_OPAQUE | FLAG_LEAVES | FLAG_GLASS_CUBE)) == 0
+                        if (f & (FLAG_FULL_OPAQUE | FLAG_LEAVES | FLAG_GLASS_CUBE)) == 0
                             && pal_meta[grid.blocks[src_off + lx] as usize].is_passable
                         {
                             seal_mask[lz * cw + lx] = true;
@@ -1857,11 +1859,12 @@ pub fn build_world_collision_with_options(
                 }
             }
 
-            // Snow[layers=2..=8]: single scan per Y slice into lazy layer masks
+            // Snow[layers=2..=8]: single scan per Y slice into hoisted lazy layer masks
             if any_snow {
+                let mut layer_masks: [Vec<bool>; 7] = Default::default();
                 for gy in 0..sy {
                     let wy = (c.min_y + gy as i32) as f64;
-                    let mut layer_masks: [Vec<bool>; 7] = Default::default();
+                    let mut any_layer = false;
                     for lz in 0..cd {
                         let gz = z0 + lz;
                         let row = (gy * sz + gz) * sx + x0;
@@ -1877,8 +1880,12 @@ pub fn build_world_collision_with_options(
                                     layer_masks[li] = vec![false; cw * cd];
                                 }
                                 layer_masks[li][lz * cw + lx] = true;
+                                any_layer = true;
                             }
                         }
+                    }
+                    if !any_layer {
+                        continue;
                     }
                     for (li, mask) in layer_masks.iter_mut().enumerate() {
                         if mask.is_empty() {
@@ -1916,9 +1923,10 @@ pub fn build_world_collision_with_options(
             // Horizontal slabs
             if any_slab {
                 const SLAB_HEIGHTS: [(f64, f64); 3] = [(0.0, 0.5), (0.5, 1.0), (0.0, 15.0 / 16.0)];
+                let mut slab_masks: [[Vec<bool>; 3]; SurfaceProp::ALL.len()] = Default::default();
                 for gy in 0..sy {
                     let wy = (c.min_y + gy as i32) as f64;
-                    let mut slab_masks: [[Vec<bool>; 3]; SurfaceProp::ALL.len()] = Default::default();
+                    let mut any_slab_y = false;
                     for lz in 0..cd {
                         let gz = z0 + lz;
                         let row = (gy * sz + gz) * sx + x0;
@@ -1936,8 +1944,12 @@ pub fn build_world_collision_with_options(
                                     slab_masks[sp_i][ki] = vec![false; cw * cd];
                                 }
                                 slab_masks[sp_i][ki][lz * cw + lx] = true;
+                                any_slab_y = true;
                             }
                         }
+                    }
+                    if !any_slab_y {
+                        continue;
                     }
                     for (sp_i, kind_masks) in slab_masks.iter_mut().enumerate() {
                         let sp = SurfaceProp::ALL[sp_i];
@@ -1972,10 +1984,11 @@ pub fn build_world_collision_with_options(
 
             // Stairs
             if any_stairs {
+                let mut base_masks: [[Vec<bool>; 2]; SurfaceProp::ALL.len()] = Default::default();
+                let mut step_masks: Vec<[[Vec<bool>; 4]; 2]> = vec![Default::default(); SurfaceProp::ALL.len()];
                 for gy in 0..sy {
                     let wy = (c.min_y + gy as i32) as f64;
-                    let mut base_masks: [[Vec<bool>; 2]; SurfaceProp::ALL.len()] = Default::default();
-                    let mut step_masks: Vec<[[Vec<bool>; 4]; 2]> = vec![Default::default(); SurfaceProp::ALL.len()];
+                    let mut any_stair_y = false;
                     for lz in 0..cd {
                         let gz = z0 + lz;
                         let row = (gy * sz + gz) * sx + x0;
@@ -1997,8 +2010,12 @@ pub fn build_world_collision_with_options(
                                     step_masks[sp_i][top][facing] = vec![false; cw * cd];
                                 }
                                 step_masks[sp_i][top][facing][lz * cw + lx] = true;
+                                any_stair_y = true;
                             }
                         }
+                    }
+                    if !any_stair_y {
+                        continue;
                     }
                     for (sp_i, sp_bases) in base_masks.iter_mut().enumerate() {
                         let sp = SurfaceProp::ALL[sp_i];
@@ -2028,11 +2045,11 @@ pub fn build_world_collision_with_options(
                             }
                         }
                     }
-                    for (sp_i, sp_steps) in step_masks.iter().enumerate() {
+                    for (sp_i, sp_steps) in step_masks.iter_mut().enumerate() {
                         let sp = SurfaceProp::ALL[sp_i];
-                        for (top, facing_masks) in sp_steps.iter().enumerate() {
+                        for (top, facing_masks) in sp_steps.iter_mut().enumerate() {
                             let (sy0, sy1) = if top == 1 { (0.0, 0.5) } else { (0.5, 1.0) };
-                            for (facing, mask) in facing_masks.iter().enumerate() {
+                            for (facing, mask) in facing_masks.iter_mut().enumerate() {
                                 if mask.is_empty() {
                                     continue;
                                 }
@@ -2103,6 +2120,7 @@ pub fn build_world_collision_with_options(
                                         }
                                     }
                                 }
+                                mask.fill(false);
                             }
                         }
                     }
@@ -2110,8 +2128,8 @@ pub fn build_world_collision_with_options(
             }
 
             // Walls & Fences
-            for (target_kind, active) in [(1u8, any_walls), (2u8, any_fences)] {
-                if !active {
+            for (target_kind, sp_mask) in [(1u8, chunk_wall_sp), (2u8, chunk_fence_sp)] {
+                if sp_mask == 0 || wf_min_gy > wf_max_gy {
                     continue;
                 }
                 let bclass = if target_kind == 1 { "wall" } else { "fence" };
@@ -2125,12 +2143,15 @@ pub fn build_world_collision_with_options(
                 let mut z_arm_mask = vec![false; cw * sy * (cd * 2)];
 
                 for sp in SurfaceProp::ALL {
+                    if (sp_mask & (1u16 << (sp as usize))) == 0 {
+                        continue;
+                    }
                     post_mask.fill(false);
                     x_arm_mask.fill(false);
                     z_arm_mask.fill(false);
                     let mut any_found = false;
 
-                    for gy in 0..sy {
+                    for gy in wf_min_gy..=wf_max_gy {
                         for lz in 0..cd {
                             let gz = z0 + lz;
                             let row = (gy * sz + gz) * sx + x0;
@@ -2442,10 +2463,6 @@ pub fn build_world_collision_with_options(
                                     damage: 12,
                                     damage_type: 8,
                                 }),
-                                4 => {
-                                    // Magma burn is handled in Lua PlayerPostThink so sneaking (IN_DUCK)
-                                    // cleanly prevents damage without an unconditional VMF trigger_hurt.
-                                }
                                 5 => hazards.push(HazardBox {
                                     kind: "cactus".to_string(),
                                     box_coords: mc_box_to_source(wx as f64, wy as f64, wz as f64, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0], origin_mc, scale),
@@ -2584,7 +2601,7 @@ pub fn build_world_collision_with_options(
 
     let connected_water_regions: usize = if total_water_voxels > 0 {
         let mut visited = vec![0u64; total_voxels.div_ceil(64)];
-        let mut queue: Vec<usize> = Vec::with_capacity(4096);
+        let mut stack: Vec<usize> = Vec::with_capacity(4096);
         let mut regions = 0usize;
         for start in 0..total_voxels {
             if (flags[start] & FLAG_WATER) == 0
@@ -2594,12 +2611,9 @@ pub fn build_world_collision_with_options(
             }
             regions += 1;
             visited[start >> 6] |= 1u64 << (start & 63);
-            queue.clear();
-            queue.push(start);
-            let mut head = 0usize;
-            while head < queue.len() {
-                let idx = queue[head];
-                head += 1;
+            stack.clear();
+            stack.push(start);
+            while let Some(idx) = stack.pop() {
                 let gy = idx / slice_sz;
                 let rem = idx % slice_sz;
                 let gz = rem / sx;
@@ -2609,7 +2623,7 @@ pub fn build_world_collision_with_options(
                         && ((visited[n_idx >> 6] >> (n_idx & 63)) & 1) == 0
                     {
                         visited[n_idx >> 6] |= 1u64 << (n_idx & 63);
-                        queue.push(n_idx);
+                        stack.push(n_idx);
                     }
                 };
                 if gx > 0 {
@@ -2705,16 +2719,10 @@ pub fn build_world_collision_with_options(
                 false
             };
             if raw_mc_pools.len() > native_budget {
-                raw_mc_pools.sort_by(|a, b| {
+                raw_mc_pools.sort_by_cached_key(|a| {
                     let surf_a = is_open_surface(a);
-                    let surf_b = is_open_surface(b);
                     let vol_a = (a[3] - a[0]) * (a[4] - a[1]) * (a[5] - a[2]);
-                    let vol_b = (b[3] - b[0]) * (b[4] - b[1]) * (b[5] - b[2]);
-                    surf_b
-                        .cmp(&surf_a)
-                        .then_with(|| vol_b.cmp(&vol_a))
-                        .then_with(|| b[4].cmp(&a[4]))
-                        .then_with(|| a.cmp(b))
+                    (std::cmp::Reverse(surf_a), std::cmp::Reverse(vol_a), std::cmp::Reverse(a[4]), *a)
                 });
                 raw_mc_pools.truncate(native_budget);
             }
@@ -2843,50 +2851,71 @@ pub fn build_world_collision_with_options(
 
     let water_flow_zones: Vec<([f64; 6], [f32; 3])> = if any_water {
         let flow_ctx = crate::mesher::WaterFlowContext::new(grid);
-        let mut flow_groups: std::collections::BTreeMap<[i8; 3], Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for gy in 0..sy {
-            for gz in 0..sz {
-                let row = (gy * sz + gz) * sx;
-                for gx in 0..sx {
-                    let v_idx = row + gx;
-                    if (flags[v_idx] & FLAG_WATER) == 0 {
-                        continue;
-                    }
-                    let pid = grid.blocks[v_idx] as usize;
-                    if grid.palette[pid].short_name() == "bubble_column" {
-                        continue;
-                    }
-                    let mc_flow = flow_ctx.flow_at(
-                        grid,
-                        c.min_x + gx as i32,
-                        c.min_y + gy as i32,
-                        c.min_z + gz as i32,
-                    );
-                    let src_fx = mc_flow[0];
-                    let src_fy = -mc_flow[2];
-                    let src_fz = mc_flow[1];
-                    let qx = (src_fx * 4.0).round() as i8;
-                    let qy = (src_fy * 4.0).round() as i8;
-                    let qz = (src_fz * 4.0).round() as i8;
-                    if qx != 0 || qy != 0 || qz != 0 {
-                        flow_groups.entry([qx, qy, qz]).or_default().push(v_idx);
+        let slice_groups: Vec<Vec<([i8; 3], [usize; 3])>> = (0..sy)
+            .into_par_iter()
+            .map(|gy| {
+                let mut local = Vec::new();
+                for gz in 0..sz {
+                    let row = (gy * sz + gz) * sx;
+                    for gx in 0..sx {
+                        let v_idx = row + gx;
+                        if (flags[v_idx] & FLAG_WATER) == 0 {
+                            continue;
+                        }
+                        let pid = grid.blocks[v_idx] as usize;
+                        if grid.palette[pid].short_name() == "bubble_column" {
+                            continue;
+                        }
+                        let mc_flow = flow_ctx.flow_at(
+                            grid,
+                            c.min_x + gx as i32,
+                            c.min_y + gy as i32,
+                            c.min_z + gz as i32,
+                        );
+                        let qx = (mc_flow[0] * 4.0).round() as i8;
+                        let qy = (-mc_flow[2] * 4.0).round() as i8;
+                        let qz = (mc_flow[1] * 4.0).round() as i8;
+                        if qx != 0 || qy != 0 || qz != 0 {
+                            local.push(([qx, qy, qz], [gx, gy, gz]));
+                        }
                     }
                 }
+                local
+            })
+            .collect();
+        type FlowGroupMap = std::collections::BTreeMap<[i8; 3], ([usize; 6], Vec<[usize; 3]>)>;
+        let mut flow_groups: FlowGroupMap = std::collections::BTreeMap::new();
+        for slice in slice_groups {
+            for (q, pt @ [gx, gy, gz]) in slice {
+                let entry = flow_groups
+                    .entry(q)
+                    .or_insert_with(|| ([gx, gy, gz, gx + 1, gy + 1, gz + 1], Vec::new()));
+                entry.0[0] = entry.0[0].min(gx);
+                entry.0[1] = entry.0[1].min(gy);
+                entry.0[2] = entry.0[2].min(gz);
+                entry.0[3] = entry.0[3].max(gx + 1);
+                entry.0[4] = entry.0[4].max(gy + 1);
+                entry.0[5] = entry.0[5].max(gz + 1);
+                entry.1.push(pt);
             }
         }
         let mut out = Vec::new();
-        for ([qx, qy, qz], indices) in flow_groups {
-            mask.fill(false);
-            for idx in indices {
-                mask[idx] = true;
+        let mut sub_mask = Vec::new();
+        for ([qx, qy, qz], (bb, pts)) in flow_groups {
+            let bsx = bb[3] - bb[0];
+            let bsy = bb[4] - bb[1];
+            let bsz = bb[5] - bb[2];
+            sub_mask.clear();
+            sub_mask.resize(bsx * bsy * bsz, false);
+            for [gx, gy, gz] in pts {
+                sub_mask[((gy - bb[1]) * bsz + (gz - bb[2])) * bsx + (gx - bb[0])] = true;
             }
             let flow_vec = [qx as f32 * 0.25, qy as f32 * 0.25, qz as f32 * 0.25];
-            for [bx0, by0, bz0, bx1, by1, bz1] in greedy_mesh_3d(&mut mask, sx, sy, sz) {
+            for [bx0, by0, bz0, bx1, by1, bz1] in greedy_mesh_3d(&mut sub_mask, bsx, bsy, bsz) {
                 let sb = mc_box_to_source(
-                    (c.min_x + bx0 as i32) as f64,
-                    (c.min_y + by0 as i32) as f64,
-                    (c.min_z + bz0 as i32) as f64,
+                    (c.min_x + (bb[0] + bx0) as i32) as f64,
+                    (c.min_y + (bb[1] + by0) as i32) as f64,
+                    (c.min_z + (bb[2] + bz0) as i32) as f64,
                     [
                         0.0,
                         0.0,
@@ -3213,49 +3242,50 @@ pub fn greedy_mesh_3d(mask: &mut [bool], sx: usize, sy: usize, sz: usize) -> Vec
     if sx == 0 || sy == 0 || sz == 0 {
         return out;
     }
-    let idx = |x: usize, y: usize, z: usize| -> usize { (y * sz + z) * sx + x };
+    let slice_sz = sx * sz;
 
     for y in 0..sy {
+        let y_off = y * slice_sz;
         for z in 0..sz {
+            let row_off = y_off + z * sx;
             let mut x = 0;
             while x < sx {
-                if !mask[idx(x, y, z)] {
-                    x += 1;
-                    continue;
-                }
+                let Some(rel_x) = mask[row_off + x..row_off + sx].iter().position(|&b| b) else {
+                    break;
+                };
+                x += rel_x;
                 // Expand along X
-                let mut w = 1;
-                while x + w < sx && mask[idx(x + w, y, z)] {
-                    w += 1;
-                }
+                let w = mask[row_off + x..row_off + sx]
+                    .iter()
+                    .take_while(|&&b| b)
+                    .count();
                 // Expand along Z
                 let mut d = 1;
-                'z_loop: while z + d < sz {
-                    for dx in 0..w {
-                        if !mask[idx(x + dx, y, z + d)] {
-                            break 'z_loop;
-                        }
+                while z + d < sz {
+                    let z_row = y_off + (z + d) * sx + x;
+                    if !mask[z_row..z_row + w].iter().all(|&b| b) {
+                        break;
                     }
                     d += 1;
                 }
                 // Expand along Y
                 let mut h = 1;
                 'y_loop: while y + h < sy {
+                    let yh_off = (y + h) * slice_sz;
                     for dz in 0..d {
-                        for dx in 0..w {
-                            if !mask[idx(x + dx, y + h, z + dz)] {
-                                break 'y_loop;
-                            }
+                        let yz_row = yh_off + (z + dz) * sx + x;
+                        if !mask[yz_row..yz_row + w].iter().all(|&b| b) {
+                            break 'y_loop;
                         }
                     }
                     h += 1;
                 }
                 // Consume volume
                 for dy in 0..h {
+                    let yd_off = (y + dy) * slice_sz;
                     for dz in 0..d {
-                        for dx in 0..w {
-                            mask[idx(x + dx, y + dy, z + dz)] = false;
-                        }
+                        let yz_row = yd_off + (z + dz) * sx + x;
+                        mask[yz_row..yz_row + w].fill(false);
                     }
                 }
                 out.push([x, y, z, x + w, y + h, z + d]);

@@ -126,21 +126,9 @@ public class McgmExportScreen extends Screen {
         return lastMapName != null && !lastMapName.isEmpty() ? lastMapName : "gm_minecraft_world";
     }
 
-    public static void setLastMapName(String mapName) {
-        if (mapName != null && !mapName.trim().isEmpty()) {
-            lastMapName = Exporter.sanitizeMapName(mapName);
-        }
-    }
-
     public static String getLastCategory() {
         ensureSettingsLoadedStatic(net.minecraft.client.MinecraftClient.getInstance());
         return lastCategory != null && !lastCategory.isEmpty() ? lastCategory : "mcgm";
-    }
-
-    public static void setLastCategory(String category) {
-        if (category != null && !category.trim().isEmpty()) {
-            lastCategory = Exporter.sanitizeCategory(category);
-        }
     }
 
     private final Screen parent;
@@ -174,6 +162,24 @@ public class McgmExportScreen extends Screen {
     private CheckboxWidget cbModSnapshot;
 
     private String statusError = "";
+    private Text cachedVolumeText = Text.empty();
+    private int cachedVolumeColor = 0x55FF55;
+    private static final Text TITLE_RU = Text.literal("Экспорт карты");
+    private static final Text TITLE_EN = Text.literal("Map export");
+    private static final Text LBL_MIN_RU = Text.literal("Мин X, Y, Z:");
+    private static final Text LBL_MIN_EN = Text.literal("Min X, Y, Z:");
+    private static final Text LBL_MAX_RU = Text.literal("Макс X, Y, Z:");
+    private static final Text LBL_MAX_EN = Text.literal("Max X, Y, Z:");
+    private static final Text LBL_MAP_RU = Text.literal("Имя карты:");
+    private static final Text LBL_MAP_EN = Text.literal("Map name:");
+    private static final Text LBL_CAT_RU = Text.literal("Категория:");
+    private static final Text LBL_CAT_EN = Text.literal("Category:");
+    private static final Text LBL_PATH_RU = Text.literal("Путь к mcgm.exe:");
+    private static final Text LBL_PATH_EN = Text.literal("Path to mcgm.exe:");
+    private static final Text LBL_MP_WORLD_RU = Text.literal("Выберите локальную копию мира");
+    private static final Text LBL_MP_WORLD_EN = Text.literal("Select a local copy of the world");
+    private static final Text LBL_WORLD_RU = Text.literal("Папка мира:");
+    private static final Text LBL_WORLD_EN = Text.literal("World folder:");
     private String mcgmPathDraft = null;
     private String minXDraft = null;
     private String minYDraft = null;
@@ -271,14 +277,17 @@ public class McgmExportScreen extends Screen {
         int y1 = topOffset + 23;
         fieldMinX = new TextFieldWidget(this.textRenderer, centerX - 120, y1, 46, 18, Text.literal("Min X"));
         fieldMinX.setText(minXDraft != null ? minXDraft : String.valueOf(min.getX()));
+        fieldMinX.setChangedListener(val -> updateVolumeLabel());
         this.addDrawableChild(fieldMinX);
 
         fieldMinY = new TextFieldWidget(this.textRenderer, centerX - 71, y1, 46, 18, Text.literal("Min Y"));
         fieldMinY.setText(minYDraft != null ? minYDraft : String.valueOf(min.getY()));
+        fieldMinY.setChangedListener(val -> updateVolumeLabel());
         this.addDrawableChild(fieldMinY);
 
         fieldMinZ = new TextFieldWidget(this.textRenderer, centerX - 22, y1, 46, 18, Text.literal("Min Z"));
         fieldMinZ.setText(minZDraft != null ? minZDraft : String.valueOf(min.getZ()));
+        fieldMinZ.setChangedListener(val -> updateVolumeLabel());
         this.addDrawableChild(fieldMinZ);
 
         btnTakePos = ButtonWidget.builder(
@@ -291,14 +300,17 @@ public class McgmExportScreen extends Screen {
         int y2 = topOffset + 43;
         fieldMaxX = new TextFieldWidget(this.textRenderer, centerX - 120, y2, 46, 18, Text.literal("Max X"));
         fieldMaxX.setText(maxXDraft != null ? maxXDraft : String.valueOf(max.getX()));
+        fieldMaxX.setChangedListener(val -> updateVolumeLabel());
         this.addDrawableChild(fieldMaxX);
 
         fieldMaxY = new TextFieldWidget(this.textRenderer, centerX - 71, y2, 46, 18, Text.literal("Max Y"));
         fieldMaxY.setText(maxYDraft != null ? maxYDraft : String.valueOf(max.getY()));
+        fieldMaxY.setChangedListener(val -> updateVolumeLabel());
         this.addDrawableChild(fieldMaxY);
 
         fieldMaxZ = new TextFieldWidget(this.textRenderer, centerX - 22, y2, 46, 18, Text.literal("Max Z"));
         fieldMaxZ.setText(maxZDraft != null ? maxZDraft : String.valueOf(max.getZ()));
+        fieldMaxZ.setChangedListener(val -> updateVolumeLabel());
         this.addDrawableChild(fieldMaxZ);
 
         btnRadius32 = ButtonWidget.builder(
@@ -404,7 +416,10 @@ public class McgmExportScreen extends Screen {
         fieldWorldOverride.setMaxLength(512);
         fieldWorldOverride.setText(worldOverride != null ? worldOverride : "");
         fieldWorldOverride.setPlaceholder(Text.literal(isRu ? "Авто (одиночный мир)" : "Current world"));
-        fieldWorldOverride.setChangedListener(val -> statusError = "");
+        fieldWorldOverride.setChangedListener(val -> {
+            statusError = "";
+            updateVolumeLabel();
+        });
         this.addDrawableChild(fieldWorldOverride);
 
         // Row 9: Action buttons
@@ -426,6 +441,36 @@ public class McgmExportScreen extends Screen {
             b -> this.close()
         ).dimensions(centerX + 100, y9, 85, 20).build();
         this.addDrawableChild(btnClose);
+        updateVolumeLabel();
+    }
+
+    private void updateVolumeLabel() {
+        if (fieldMinX == null || fieldMaxX == null) return;
+        boolean isRu = "ru".equals(getEffectiveLanguage());
+        int x1 = parseCoord(fieldMinX.getText(), 0);
+        int y1 = parseCoord(fieldMinY.getText(), 0);
+        int z1 = parseCoord(fieldMinZ.getText(), 0);
+        int x2 = parseCoord(fieldMaxX.getText(), 0);
+        int y2 = parseCoord(fieldMaxY.getText(), 0);
+        int z2 = parseCoord(fieldMaxZ.getText(), 0);
+
+        long dx = Math.abs((long) x2 - (long) x1) + 1L;
+        long dy = Math.abs((long) y2 - (long) y1) + 1L;
+        long dz = Math.abs((long) z2 - (long) z1) + 1L;
+        long total = dx * dy * dz;
+
+        int color = (total > 1_000_000L) ? 0xFFAA00 : 0x55FF55;
+        String volStr = isRu
+            ? String.format("Регион: %d × %d × %d (%s блоков)", dx, dy, dz, String.format("%,d", total))
+            : String.format("Selection: %d × %d × %d (%s blocks)", dx, dy, dz, String.format("%,d", total));
+        boolean remoteMp = Exporter.isRemoteMultiplayer(this.client);
+        boolean overrideEmpty = fieldWorldOverride == null || fieldWorldOverride.getText().trim().isEmpty();
+        if (remoteMp && overrideEmpty) {
+            volStr += isRu ? " [MP: укажите мир]" : " [MP: set world path]";
+            color = 0xFFAA00;
+        }
+        cachedVolumeText = Text.literal(volStr);
+        cachedVolumeColor = color;
     }
 
     private void refreshLocalizedLabels() {
@@ -446,6 +491,7 @@ public class McgmExportScreen extends Screen {
         if (btnExport != null) btnExport.setMessage(Text.literal(isRu ? "Экспорт в GMod" : "Export to GMod"));
         if (btnOpenGui != null) btnOpenGui.setMessage(Text.literal(isRu ? "Открыть MCGM" : "Open MCGM"));
         if (btnClose != null) btnClose.setMessage(Text.literal(isRu ? "Закрыть" : "Close"));
+        updateVolumeLabel();
     }
 
     private void onTakeMyPos() {
@@ -657,49 +703,27 @@ public class McgmExportScreen extends Screen {
         // Title
         context.drawCenteredTextWithShadow(
             this.textRenderer,
-            Text.literal(isRu ? "Экспорт карты" : "Map export"),
+            isRu ? TITLE_RU : TITLE_EN,
             centerX, topOffset + 7, 0xFFFFFF
         );
 
         // Coordinate row labels
-        String lblMin = isRu ? "Мин X, Y, Z:" : "Min X, Y, Z:";
-        String lblMax = isRu ? "Макс X, Y, Z:" : "Max X, Y, Z:";
-        context.drawTextWithShadow(this.textRenderer, Text.literal(lblMin), centerX - 190, topOffset + 28, 0xCCCCCC);
-        context.drawTextWithShadow(this.textRenderer, Text.literal(lblMax), centerX - 190, topOffset + 48, 0xCCCCCC);
+        context.drawTextWithShadow(this.textRenderer, isRu ? LBL_MIN_RU : LBL_MIN_EN, centerX - 190, topOffset + 28, 0xCCCCCC);
+        context.drawTextWithShadow(this.textRenderer, isRu ? LBL_MAX_RU : LBL_MAX_EN, centerX - 190, topOffset + 48, 0xCCCCCC);
 
         // Map & Category labels
-        context.drawTextWithShadow(
-            this.textRenderer,
-            Text.literal(isRu ? "Имя карты:" : "Map name:"),
-            centerX - 190, topOffset + 64, 0xCCCCCC
-        );
-        context.drawTextWithShadow(
-            this.textRenderer,
-            Text.literal(isRu ? "Категория:" : "Category:"),
-            centerX + 5, topOffset + 64, 0xCCCCCC
-        );
+        context.drawTextWithShadow(this.textRenderer, isRu ? LBL_MAP_RU : LBL_MAP_EN, centerX - 190, topOffset + 64, 0xCCCCCC);
+        context.drawTextWithShadow(this.textRenderer, isRu ? LBL_CAT_RU : LBL_CAT_EN, centerX + 5, topOffset + 64, 0xCCCCCC);
 
         // Path & World folder labels
-        context.drawTextWithShadow(
-            this.textRenderer,
-            Text.literal(isRu ? "Путь к mcgm.exe:" : "Path to mcgm.exe:"),
-            centerX - 190, topOffset + 178, 0xCCCCCC
-        );
+        context.drawTextWithShadow(this.textRenderer, isRu ? LBL_PATH_RU : LBL_PATH_EN, centerX - 190, topOffset + 178, 0xCCCCCC);
 
         boolean remoteMp = Exporter.isRemoteMultiplayer(this.client);
         boolean overrideEmpty = fieldWorldOverride == null || fieldWorldOverride.getText().trim().isEmpty();
         if (remoteMp && overrideEmpty) {
-            context.drawTextWithShadow(
-                this.textRenderer,
-                Text.literal(isRu ? "Выберите локальную копию мира" : "Select a local copy of the world"),
-                centerX + 5, topOffset + 178, 0xFF6666
-            );
+            context.drawTextWithShadow(this.textRenderer, isRu ? LBL_MP_WORLD_RU : LBL_MP_WORLD_EN, centerX + 5, topOffset + 178, 0xFF6666);
         } else {
-            context.drawTextWithShadow(
-                this.textRenderer,
-                Text.literal(isRu ? "Папка мира:" : "World folder:"),
-                centerX + 5, topOffset + 178, 0xCCCCCC
-            );
+            context.drawTextWithShadow(this.textRenderer, isRu ? LBL_WORLD_RU : LBL_WORLD_EN, centerX + 5, topOffset + 178, 0xCCCCCC);
         }
 
         // Dynamic volume / error / warning line
@@ -707,27 +731,7 @@ public class McgmExportScreen extends Screen {
             String clippedErr = this.textRenderer.trimToWidth(statusError, 375);
             context.drawCenteredTextWithShadow(this.textRenderer, Text.literal(clippedErr), centerX, topOffset + 209, 0xFF5555);
         } else {
-            int x1 = parseCoord(fieldMinX.getText(), 0);
-            int y1 = parseCoord(fieldMinY.getText(), 0);
-            int z1 = parseCoord(fieldMinZ.getText(), 0);
-            int x2 = parseCoord(fieldMaxX.getText(), 0);
-            int y2 = parseCoord(fieldMaxY.getText(), 0);
-            int z2 = parseCoord(fieldMaxZ.getText(), 0);
-
-            long dx = Math.abs((long) x2 - (long) x1) + 1L;
-            long dy = Math.abs((long) y2 - (long) y1) + 1L;
-            long dz = Math.abs((long) z2 - (long) z1) + 1L;
-            long total = dx * dy * dz;
-
-            int color = (total > 1_000_000L) ? 0xFFAA00 : 0x55FF55;
-            String volStr = isRu
-                ? String.format("Регион: %d × %d × %d (%s блоков)", dx, dy, dz, String.format("%,d", total))
-                : String.format("Selection: %d × %d × %d (%s blocks)", dx, dy, dz, String.format("%,d", total));
-            if (remoteMp && overrideEmpty) {
-                volStr += isRu ? " [MP: укажите мир]" : " [MP: set world path]";
-                color = 0xFFAA00;
-            }
-            context.drawCenteredTextWithShadow(this.textRenderer, Text.literal(volStr), centerX, topOffset + 209, color);
+            context.drawCenteredTextWithShadow(this.textRenderer, cachedVolumeText, centerX, topOffset + 209, cachedVolumeColor);
         }
 
         super.render(context, mouseX, mouseY, delta);
@@ -737,13 +741,28 @@ public class McgmExportScreen extends Screen {
     public void close() {
         captureWidgetState();
         if (!closingAfterLaunch) {
-            if (fieldMcgmPath != null) {
-                String trimmedPath = fieldMcgmPath.getText().trim();
-                if (!trimmedPath.isEmpty() && Exporter.isValidMcgmTarget(new File(trimmedPath))) {
-                    Exporter.saveMcgmPath(this.client, trimmedPath);
+            if (this.client != null) {
+                Exporter.ScreenSettings s = new Exporter.ScreenSettings();
+                s.mapName = getLastMapName();
+                s.category = getLastCategory();
+                s.languageMode = languageMode;
+                s.lightingStyle = lightingStyle;
+                s.mcPhysics = mcPhysics;
+                s.hqLight = hqLight;
+                s.importGMod = importGMod;
+                s.exportVmf = exportVmf;
+                s.captureModSnapshot = captureModSnapshot;
+                s.dimensionMode = dimensionMode;
+                s.worldOverride = worldOverride != null ? worldOverride : "";
+                String mcgmPath = null;
+                if (fieldMcgmPath != null) {
+                    String trimmedPath = fieldMcgmPath.getText().trim();
+                    if (!trimmedPath.isEmpty() && Exporter.isValidMcgmTarget(new File(trimmedPath))) {
+                        mcgmPath = trimmedPath;
+                    }
                 }
+                Exporter.saveScreenSettingsAndMcgmPath(this.client, s, mcgmPath);
             }
-            persistSettings();
         }
         if (this.client != null) {
             this.client.setScreen(this.parent);

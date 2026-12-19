@@ -34,6 +34,7 @@ impl SnapshotBounds {
     }
 }
 
+// Deserialized from snapshot manifest.json for schema compatibility.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SnapshotSummaryMeta {
@@ -45,21 +46,25 @@ pub struct SnapshotSummaryMeta {
     pub unique_textures: usize,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotTextureMeta {
     pub id: String,
     pub path: String,
+    // Kept non-defaulted so manifest deserialization validates required schema fields.
+    #[allow(dead_code)]
     pub source_id: String,
+    #[allow(dead_code)]
     pub width: u32,
+    #[allow(dead_code)]
     pub height: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeshMeta {
     pub id: String,
     pub path: String,
+    // Kept non-defaulted so manifest deserialization validates required schema fields.
+    #[allow(dead_code)]
     pub triangle_count: usize,
 }
 
@@ -71,13 +76,13 @@ pub enum CaptureStatus {
     Fallback,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotBlockEntry {
     pub x: i32,
     pub y: i32,
     pub z: i32,
     pub block_id: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub has_block_entity: bool,
     pub capture_status: CaptureStatus,
@@ -93,17 +98,19 @@ pub struct SnapshotBlockEntry {
     pub luminance: u8,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub format_version: u32,
     pub coord_system: String,
     pub dimension: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub world_name: String,
+    #[allow(dead_code)]
     #[serde(default)]
     pub captured_at_utc: String,
     pub bounds: SnapshotBounds,
+    #[allow(dead_code)]
     #[serde(default)]
     pub summary: SnapshotSummaryMeta,
     #[serde(default)]
@@ -141,8 +148,6 @@ pub struct SnapshotMeshFile {
 
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotApplyReport {
-    #[allow(dead_code)]
-    pub total_manifest_blocks: usize,
     pub covered_blocks: usize,
     pub full_blocks: usize,
     pub partial_blocks: usize,
@@ -168,8 +173,6 @@ impl SnapshotApplyReport {
 
 #[derive(Debug, Clone)]
 pub struct LoadedModSnapshot {
-    #[allow(dead_code)]
-    pub root_dir: PathBuf,
     pub manifest: SnapshotManifest,
     pub textures_png: HashMap<String, Vec<u8>>,
     pub meshes: HashMap<String, Vec<SnapshotTri>>,
@@ -372,7 +375,6 @@ impl LoadedModSnapshot {
 
         let mut blocks_by_pos = HashMap::new();
         let mut report = SnapshotApplyReport {
-            total_manifest_blocks: manifest.blocks.len(),
             unique_meshes: meshes.len(),
             unique_textures: textures_png.len(),
             ..Default::default()
@@ -448,7 +450,6 @@ impl LoadedModSnapshot {
         }
 
         Ok(Self {
-            root_dir,
             manifest,
             textures_png,
             meshes,
@@ -487,10 +488,10 @@ impl LoadedModSnapshot {
         out
     }
 
-    pub fn register_textures(&self, assets: &mut crate::assets::AssetIndex) {
-        for (tex_id, png_bytes) in &self.textures_png {
-            let key = snapshot_tex_ref(tex_id);
-            assets.register_snapshot_texture(&key, png_bytes.clone());
+    pub fn register_textures(&mut self, assets: &mut crate::assets::AssetIndex) {
+        for (tex_id, png_bytes) in self.textures_png.drain() {
+            let key = snapshot_tex_ref(&tex_id);
+            assets.register_snapshot_texture(&key, png_bytes);
         }
     }
 
@@ -676,7 +677,7 @@ pub fn build_mod_compatibility_report(
                 let mut missing_any = false;
                 for el in els {
                     for face in el.faces.values() {
-                        if face.texture.starts_with('#') || assets.resolve_texture_hash_inputs(&face.texture).is_none() {
+                        if face.texture.starts_with('#') || !assets.has_texture(&face.texture) {
                             missing_any = true;
                             if acc.missing_textures.len() < 32 {
                                 acc.missing_textures.insert(face.texture.clone());
@@ -696,7 +697,7 @@ pub fn build_mod_compatibility_report(
             Some(ResolvedBlockModel::Obj(tris)) if !tris.is_empty() => {
                 let mut missing_any = false;
                 for t in tris {
-                    if assets.resolve_texture_hash_inputs(&t.texture).is_none() {
+                    if !assets.has_texture(&t.texture) {
                         missing_any = true;
                         if acc.missing_textures.len() < 32 {
                             acc.missing_textures.insert(t.texture.clone());

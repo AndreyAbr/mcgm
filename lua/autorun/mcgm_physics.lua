@@ -107,6 +107,7 @@ local MCGM = {
     SessionEnabledOverride = nil,
     Maps = (prevMCGM and prevMCGM.Maps) or {},
     ActiveMap = nil,
+    _CheckedMap = nil,
     SmoothFallOrigFinish = prevMCGM and prevMCGM.SmoothFallOrigFinish or nil,
     SmoothFallOrigCam = prevMCGM and prevMCGM.SmoothFallOrigCam or nil,
 }
@@ -148,6 +149,9 @@ function _G.MCGM_RegisterMap(mapName, data)
     if not isstring(mapName) or not istable(data) then return end
     local key = string.lower(mapName)
     MCGM.Maps[key] = data
+    if MCGM._CheckedMap == key then
+        MCGM._CheckedMap = nil
+    end
     if string.lower(game.GetMap() or "") == key then
         MCGM.ActiveMap = data
         ApplyDlightChunkFix()
@@ -163,9 +167,14 @@ local function LoadCurrentMapData()
     local existing = MCGM.Maps[curMap]
     if existing then
         MCGM.ActiveMap = existing
+        MCGM._CheckedMap = curMap
         ApplyDlightChunkFix()
         return existing
     end
+    if MCGM._CheckedMap == curMap then
+        return nil
+    end
+    MCGM._CheckedMap = curMap
     for _, dir in ipairs(MAP_DIRS) do
         local mapFile = dir .. curMap .. ".lua"
         if file.Exists(mapFile, "LUA") then
@@ -230,6 +239,10 @@ function MCGM.IsMapActive()
     return active
 end
 
+local QueryZones
+local WATER_KINDS = { "water" }
+local _waterOut = {}
+
 function MCGM.IsEyesInWater(ply)
     if not IsValid(ply) then return false end
     if ply:WaterLevel() >= 3 then return true end
@@ -239,7 +252,7 @@ function MCGM.IsEyesInWater(ply)
     local mapCfg = GetActiveMapConfig()
     if not mapCfg or not mapCfg.has_runtime_water then return false end
     local eyePos = ply:EyePos()
-    local hits = QueryZones(mapCfg, eyePos.x - 1, eyePos.y - 1, eyePos.z - 1, eyePos.x + 1, eyePos.y + 1, eyePos.z + 1, { "water" })
+    local hits = QueryZones(mapCfg, eyePos.x - 1, eyePos.y - 1, eyePos.z - 1, eyePos.x + 1, eyePos.y + 1, eyePos.z + 1, WATER_KINDS, _waterOut)
     return hits ~= nil and hits.water ~= nil
 end
 
@@ -250,8 +263,9 @@ local function ShouldSuppressSmoothFall()
     return MCGM.IsMapActive()
 end
 
-local function SyncSmoothFallHooks()
+local function SyncSmoothFallHooks(fromInit)
     if MCGM.SmoothFallSynced then return end
+    if not fromInit and MCGM.SmoothFallCheckedPostInit then return end
     MCGM.IsMapActive()
     local tbl = hook.GetTable()
     if not tbl then return end
@@ -299,6 +313,8 @@ local function SyncSmoothFallHooks()
 
     if wrappedAny or (fm and fm["MCGM_SmoothBlockDescent"] == MCGM.SmoothFallWrappedFinish) then
         MCGM.SmoothFallSynced = true
+    elseif fromInit then
+        MCGM.SmoothFallCheckedPostInit = true
     end
 end
 
@@ -319,7 +335,7 @@ local function GetSimTick()
     return math.floor(CurTime() / ti + 0.5)
 end
 
-local function ApplyHullAndEyes(ply, mins, maxs, dmaxs, viewOff, duckViewOff, forceVerify)
+local function ApplyHullAndEyes(ply, mins, maxs, dmaxs, viewOff, duckViewOff)
     local cache = ply._mcgmHullCache
     local sameCached = cache
         and math.abs(cache.minX - mins.x) < 0.05 and math.abs(cache.maxZ - maxs.z) < 0.05
@@ -333,7 +349,7 @@ local function ApplyHullAndEyes(ply, mins, maxs, dmaxs, viewOff, duckViewOff, fo
         ply:SetViewOffsetDucked(duckViewOff)
     end
     local tick = GetSimTick()
-    if sameCached and not forceVerify and (tick - (cache.verifyTick or 0)) < 64 then return end
+    if sameCached and (tick - (cache.verifyTick or 0)) < 64 then return end
     local curMin, curMax = ply:GetHull()
     if not NearlySameVec(curMin, mins) or not NearlySameVec(curMax, maxs) then
         ply:SetHull(mins, maxs)
@@ -357,7 +373,7 @@ end
 local function SnapshotPlayerDefaults(ply)
     if not IsValid(ply) or ply._mcgmOrig then return end
     local hMin, hMax = ply:GetHull()
-    local dMin, dMax = ply:GetHullDuck()
+    local _, dMax = ply:GetHullDuck()
     ply._mcgmOrig = {
         mins = hMin or VANILLA_MINS,
         maxs = hMax or VANILLA_MAXS,
@@ -435,14 +451,20 @@ local function OnPhysicsEnabledChanged()
 end
 
 hook.Add("InitPostEntity", "MCGM_SyncSmoothFallInit", function()
-    SyncSmoothFallHooks()
+    MCGM._CheckedMap = nil
+    MCGM.SmoothFallCheckedPostInit = nil
+    SyncSmoothFallHooks(true)
     if CLIENT then
         ApplyDlightChunkFix()
     end
 end)
-if CLIENT then
-    hook.Add("ShutDown", "MCGM_RestoreDlight", RestoreDlightSetting)
-end
+hook.Add("ShutDown", "MCGM_PhysicsMapReset", function()
+    MCGM._CheckedMap = nil
+    MCGM.ActiveMap = nil
+    if CLIENT then
+        RestoreDlightSetting()
+    end
+end)
 cvars.AddChangeCallback("mcgm_physics_enabled", function(_, _, n)
     cv_enabled = tonumber(n) or -1
     MCGM.SessionEnabledOverride = cv_enabled
@@ -504,7 +526,7 @@ local function GetTickState(ply, tick)
     return nil
 end
 
-local function StoreTickState(ply, tick, onGround, guardGrounded, fromJump, onIce, onIceAir, x, y, z, vx, vy, vz, peakZ, fwdHeld, spdHeld, wTapTime, sprintActive, sprinting)
+local function StoreTickState(ply, tick, onGround, guardGrounded, fromJump, onIce, onIceAir, x, y, z, vx, vy, vz, peakZ, fwdHeld, spdHeld, wTapTime, sprintActive)
     local ring = ply._mcgmRing
     if not ring then
         ring = {}
@@ -531,7 +553,6 @@ local function StoreTickState(ply, tick, onGround, guardGrounded, fromJump, onIc
     st.spd_held = spdHeld
     st.w_tap_time = wTapTime
     st.sprint_active = sprintActive
-    st.sprinting = sprinting
 end
 
 -- Supports both keyed-array buckets (`mapCfg.buckets[cx][cy][kind] = {x0,y0,z0,x1,y1,z1,...}`)
@@ -550,8 +571,9 @@ local function ClearTable(t)
     end
 end
 
-local function QueryZones(mapCfg, qx0, qy0, qz0, qx1, qy1, qz1, kinds, out)
+QueryZones = function(mapCfg, qx0, qy0, qz0, qx1, qy1, qz1, kinds, out)
     if not mapCfg then return nil end
+    out = out or {}
 
     local hasKinds = mapCfg.has_kinds
     if hasKinds then
@@ -910,9 +932,9 @@ hook.Add("SetupMove", "MCGM_PhysicsSetupMove", function(ply, mv, cmd)
                 local S = tonumber(mapCfg.scale) or 39.37
                 local pos = mv:GetOrigin()
                 local hMin, hMax = ply:GetHull()
-                local hits = QueryZones(mapCfg, pos.x + hMin.x, pos.y + hMin.y, pos.z, pos.x + hMax.x, pos.y + hMax.y, pos.z + hMax.z, { "water" })
+                local hits = QueryZones(mapCfg, pos.x + hMin.x, pos.y + hMin.y, pos.z, pos.x + hMax.x, pos.y + hMax.y, pos.z + hMax.z, WATER_KINDS, _waterOut)
                 local eyePos = ply:EyePos()
-                local eyeHits = QueryZones(mapCfg, eyePos.x - 1, eyePos.y - 1, eyePos.z - 1, eyePos.x + 1, eyePos.y + 1, eyePos.z + 1, { "water" })
+                local eyeHits = QueryZones(mapCfg, eyePos.x - 1, eyePos.y - 1, eyePos.z - 1, eyePos.x + 1, eyePos.y + 1, eyePos.z + 1, WATER_KINDS, _waterOut)
                 ply._mcgmEyesInWater = (eyeHits ~= nil and eyeHits.water ~= nil)
                 if hits and hits.water then
                     local vel = mv:GetVelocity()
@@ -990,7 +1012,6 @@ hook.Add("SetupMove", "MCGM_PhysicsSetupMove", function(ply, mv, cmd)
             spd_held = mv:KeyDown(IN_SPEED),
             w_tap_time = -10,
             sprint_active = false,
-            sprinting = false,
         }
     end
 
@@ -1067,10 +1088,9 @@ hook.Add("SetupMove", "MCGM_PhysicsSetupMove", function(ply, mv, cmd)
     if not eyesInWater and useZones and (inWater or mapCfg.has_runtime_water) then
         ctx._eyeOut = ctx._eyeOut or {}
         local eyePos = ply:EyePos()
-        local eyeHits = QueryZones(mapCfg, eyePos.x - 1, eyePos.y - 1, eyePos.z - 1, eyePos.x + 1, eyePos.y + 1, eyePos.z + 1, { "water" }, ctx._eyeOut)
+        local eyeHits = QueryZones(mapCfg, eyePos.x - 1, eyePos.y - 1, eyePos.z - 1, eyePos.x + 1, eyePos.y + 1, eyePos.z + 1, WATER_KINDS, ctx._eyeOut)
         eyesInWater = (eyeHits ~= nil and eyeHits.water ~= nil)
     end
-    ctx.eyesInWater = eyesInWater
     ply._mcgmEyesInWater = eyesInWater
     local inLava = useZones and volHits ~= nil and volHits.lava ~= nil
     local inCobweb = useZones and volHits ~= nil and volHits.cobweb ~= nil
@@ -1495,9 +1515,7 @@ hook.Add("SetupMove", "MCGM_PhysicsSetupMove", function(ply, mv, cmd)
     ctx.dt = dt
     ctx.walkSpeed = walkSpeed
     ctx.sprintSpeed = sprintSpeed
-    ctx.sneakSpeed = effSneak
     ctx.jumpPower = jumpPower
-    ctx.onGroundStart = onGround
     ctx.inWater = inWater
     ctx.inBubbleUp = inBubbleUp
     ctx.inBubbleDown = inBubbleDown
@@ -1516,7 +1534,6 @@ hook.Add("SetupMove", "MCGM_PhysicsSetupMove", function(ply, mv, cmd)
     ctx.inClimb = inClimb
     ctx.honeySide = honeySide
     ctx.surfKind = surfKind
-    ctx.surfMul = surfMul
     ctx.sprinting = isSprinting
     ctx.sprintToggle = sprintToggle
     ctx.wTapTime = wTapTime
@@ -1524,17 +1541,12 @@ hook.Add("SetupMove", "MCGM_PhysicsSetupMove", function(ply, mv, cmd)
     ctx.spdHeld = spdHeld
     ctx.hullMin = hullMin
     ctx.activeMax = activeMax
-    ctx.blockX = blockX
-    ctx.blockY = blockY
     ctx.iceSlip = iceSlip
     ctx.iceComputed = iceComputed
     ctx.iceVx = iceVx
     ctx.iceVy = iceVy
     ctx.iceSpd = iceSpd
     ctx.iceHasInput = iceHasInput
-    ctx.iceWishDirX = iceWishDirX
-    ctx.iceWishDirY = iceWishDirY
-    ctx.prePos = pos
     ctx.preVel = vel
     ctx.prev = prev
 end)
@@ -1877,18 +1889,19 @@ hook.Add("FinishMove", "MCGM_PhysicsFinishMove", function(ply, mv)
         pos.x, pos.y, pos.z,
         vel.x, vel.y, vel.z,
         peakZ,
-        ctx.fwdHeld, ctx.spdHeld, ctx.wTapTime, ctx.sprintToggle, ctx.sprinting
+        ctx.fwdHeld, ctx.spdHeld, ctx.wTapTime, ctx.sprintToggle
     )
 end)
 
+local ZERO_ANGLE = Angle(0, 0, 0)
 hook.Add("OnPlayerHitGround", "MCGM_SoftShortLanding", function(ply, inWater, onFloater, speed)
     if inWater or onFloater then return end
     local mapCfg = GetActiveMapConfig()
     if not mapCfg or not IsPhysicsEnabled(mapCfg) then return end
     if not IsValid(ply) then return end
     if (speed or 0) < 480 then
-        ply:SetViewPunchAngles(Angle(0, 0, 0))
-        ply:SetViewPunchVelocity(Angle(0, 0, 0))
+        ply:SetViewPunchAngles(ZERO_ANGLE)
+        ply:SetViewPunchVelocity(ZERO_ANGLE)
     end
 end)
 
@@ -1953,7 +1966,14 @@ if SERVER then
             freeze = math.max(0.0, freeze - dt / 3.0)
         end
         ply._mcgmFreeze = freeze
-        ply:SetNW2Float("mcgm_freeze", freeze)
+        local lastNetFreeze = ply._mcgmLastNetFreeze
+        if lastNetFreeze == nil
+            or math.abs(freeze - lastNetFreeze) > 0.005
+            or ((freeze == 0 or freeze == 1) and lastNetFreeze ~= freeze)
+        then
+            ply._mcgmLastNetFreeze = freeze
+            ply:SetNW2Float("mcgm_freeze", freeze)
+        end
 
         -- Adult sweet berry bush movement-only thorn damage (1 dmg / 0.5s, 0 when stationary)
         if ctx.inBerryBush then
@@ -2126,11 +2146,12 @@ if CLIENT then
         local now = CurTime()
         if now < _nextBubbleEmit then return end
         _nextBubbleEmit = now + 0.12
+        local pos = ply:GetPos()
         if not _bubbleEmitter or not IsValid(_bubbleEmitter) then
-            _bubbleEmitter = ParticleEmitter(ply:GetPos())
+            _bubbleEmitter = ParticleEmitter(pos)
         end
         if not _bubbleEmitter then return end
-        local pos = ply:GetPos()
+        _bubbleEmitter:SetPos(pos)
         local S = ctx.S or 39.37
         local p = _bubbleEmitter:Add("effects/bubble", Vector(
             pos.x + math.Rand(-0.35 * S, 0.35 * S),
@@ -2146,6 +2167,17 @@ if CLIENT then
             p:SetVelocity(Vector(0, 0, ctx.inBubbleUp and (3.5 * S) or (-3.0 * S)))
         end
     end)
+
+    hook.Add("ShutDown", "MCGM_BubbleEmitterCleanup", function()
+        if _bubbleEmitter and IsValid(_bubbleEmitter) then
+            _bubbleEmitter:Finish()
+        end
+        _bubbleEmitter = nil
+    end)
+
+    local DEBUG_HUD_COLOR = Color(230, 245, 255, 255)
+    local DEBUG_FALLBACK_COLOR = Color(180, 255, 180, 160)
+    local DEBUG_FLOW_LINE_COLOR = Color(0, 255, 255, 255)
 
     hook.Add("HUDPaint", "MCGM_DebugAndFrostHUD", function()
         local ply = LocalPlayer()
@@ -2192,7 +2224,7 @@ if CLIENT then
         surface.SetDrawColor(10, 14, 20, 185)
         surface.DrawRect(16, 16, 510, #lines * 18 + 14)
         for i = 1, #lines do
-            draw.SimpleText(lines[i], "BudgetLabel", 24, 22 + (i - 1) * 18, Color(230, 245, 255, 255))
+            draw.SimpleText(lines[i], "BudgetLabel", 24, 22 + (i - 1) * 18, DEBUG_HUD_COLOR)
         end
     end)
 
@@ -2234,7 +2266,7 @@ if CLIENT then
                             local showWater = (kind == "water" or kind == "water_flow" or kind == "bubble_up" or kind == "bubble_down")
                             if (cv_debug or cv_debug_zones) or (cv_debug_water and showWater) then
                                 local stride = (kind == "water_flow") and 9 or 6
-                                local clr = DEBUG_ZONE_COLORS[kind] or Color(180, 255, 180, 160)
+                                local clr = DEBUG_ZONE_COLORS[kind] or DEBUG_FALLBACK_COLOR
                                 for i = 1, #arr, stride do
                                     if drawn >= 64 then return end
                                     _dbgMin:SetUnpacked(arr[i], arr[i + 1], arr[i + 2])
@@ -2246,7 +2278,7 @@ if CLIENT then
                                         local mz = (arr[i + 2] + arr[i + 5]) * 0.5
                                         _dbgMin:SetUnpacked(mx, my, mz)
                                         _dbgMax:SetUnpacked(mx + arr[i + 6] * 28, my + arr[i + 7] * 28, mz + arr[i + 8] * 28)
-                                        render.DrawLine(_dbgMin, _dbgMax, Color(0, 255, 255, 255), true)
+                                        render.DrawLine(_dbgMin, _dbgMax, DEBUG_FLOW_LINE_COLOR, true)
                                     end
                                     drawn = drawn + 1
                                 end

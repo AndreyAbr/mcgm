@@ -726,6 +726,29 @@ pub fn resolve_effective_max_convex(cli_override: usize, config_value: usize) ->
     }
 }
 
+/// Caps per-model StudioMDL `$concave` hull count to avoid Valve StudioMDL's
+/// super-linear (~O(N^2)) IVP physics compile bottleneck on large regional models,
+/// while never exceeding `eff_max_convex` and scaling up on huge worlds to keep
+/// total static prop count safely below Source's 4096 limit.
+pub fn resolve_studiomdl_collision_batch_limit(
+    eff_max_convex: usize,
+    estimated_chunks: usize,
+) -> usize {
+    const DEFAULT_COL_BATCH_MAX: usize = 2048;
+    let base_cap = std::env::var("MCGM_COL_BATCH_MAX")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v >= 64)
+        .unwrap_or(DEFAULT_COL_BATCH_MAX);
+    if eff_max_convex <= base_cap {
+        return eff_max_convex;
+    }
+    if estimated_chunks.saturating_mul(4) > 2400 {
+        return eff_max_convex;
+    }
+    base_cap
+}
+
 pub fn run_export_pipeline(
     mut opts: PipelineOptions,
     mut on_progress: impl FnMut(u32, &str),
@@ -836,6 +859,12 @@ pub fn run_export_pipeline(
         norm_coords.size_z(),
     );
     let eff_max_convex = resolve_effective_max_convex(opts.max_convex, tools.max_convex_pieces);
+    let col_batch_limit = {
+        let cs = eff_chunk_size.max(1);
+        let nx = norm_coords.size_x().div_ceil(cs).max(1);
+        let nz = norm_coords.size_z().div_ceil(cs).max(1);
+        resolve_studiomdl_collision_batch_limit(eff_max_convex, nx.saturating_mul(nz))
+    };
     let eff_max_workers = resolve_effective_workers(opts.max_workers);
     let pre_est = estimate_source_engine_limits(
         norm_coords.size_x(),
@@ -881,12 +910,13 @@ pub fn run_export_pipeline(
     }
     let (grid_res, assets) = rayon::join(
         || load_world_region(&opts.world_dir, &opts.dimension, norm_coords, eff_scale),
-        || AssetIndex::discover_and_load(
+        || AssetIndex::discover_with_hint(
             tools.vanilla_jar.as_deref(),
             Some(&opts.world_dir),
             &[],
             &packs,
             opts.resource_packs.is_some(),
+            Some(&work_dir.join("vanilla-jar.hint")),
         ),
     );
     let mut assets = assets?;
@@ -928,7 +958,7 @@ pub fn run_export_pipeline(
         );
     }
     let mod_snapshot = if let Some(ref snap_path) = opts.mod_snapshot {
-        let snap = crate::snapshot::LoadedModSnapshot::load_and_validate(
+        let mut snap = crate::snapshot::LoadedModSnapshot::load_and_validate(
             snap_path,
             &grid.coords,
             &opts.dimension,
@@ -1063,6 +1093,11 @@ pub fn run_export_pipeline(
     );
     let atlas_png = work_dir.join(format!("atlas_{}.png", atlas_hash8));
     let atlas_meta = work_dir.join(format!("atlas_{}.json", atlas_hash8));
+    let leaves_atlas_png = work_dir.join(format!(
+        "atlas_leaves_{}_{}.png",
+        atlas_hash8,
+        if eff_foliage_quality == crate::atlas::FoliageQuality::Fast { "fast" } else { "fancy" }
+    ));
     let sign_png = work_dir.join("sign_atlas.png");
     let door_png_dir = work_dir.join("doors");
     let water_png_dir = work_dir.join("water");
@@ -1088,7 +1123,22 @@ pub fn run_export_pipeline(
                 && crate::atlas::is_valid_png_file(&atlas_png)
                 && atlas_meta.is_file()
             {
-                if let Ok(cached_atlas) = load_atlas_cache_meta(&atlas_meta) {
+                if let Ok(mut cached_atlas) = load_atlas_cache_meta(&atlas_meta) {
+                    if eff_foliage_quality == crate::atlas::FoliageQuality::Fancy {
+                        let _ = std::fs::copy(&atlas_png, &leaves_atlas_png);
+                    } else if !crate::atlas::is_valid_png_file(&leaves_atlas_png) {
+                        if let Ok(dyn_img) = image::open(&atlas_png) {
+                            let mut limg = dyn_img.to_rgba8();
+                            crate::atlas::apply_fast_leaves_alpha_in_place(
+                                &mut limg,
+                                &cached_atlas.rects,
+                                cached_atlas.width,
+                                cached_atlas.height,
+                            );
+                            let _ = crate::atlas::save_png_fast(&limg, &leaves_atlas_png);
+                        }
+                    }
+                    cached_atlas.image = image::RgbaImage::new(0, 0);
                     atlas_cache_hit = true;
                     atlas_opt = Some(cached_atlas);
                     return;
@@ -1099,21 +1149,44 @@ pub fn run_export_pipeline(
                 crate::atlas::apply_visual_grade(&mut a.image, eff_brightness, eff_saturation);
             }
             let png_res = crate::atlas::save_png_fast(&a.image, &atlas_png);
-            let meta_res = if png_res.is_ok() {
+            let leaves_res = if png_res.is_ok() {
+                if eff_foliage_quality == crate::atlas::FoliageQuality::Fast {
+                    crate::atlas::apply_fast_leaves_alpha_in_place(
+                        &mut a.image,
+                        &a.rects,
+                        a.width,
+                        a.height,
+                    );
+                    crate::atlas::save_png_fast(&a.image, &leaves_atlas_png)
+                } else {
+                    std::fs::copy(&atlas_png, &leaves_atlas_png)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            } else {
+                Ok(())
+            };
+            let meta_res = if png_res.is_ok() && leaves_res.is_ok() {
                 save_atlas_cache_meta(&a, &atlas_meta, 8)
             } else {
                 Ok(())
             };
-            atlas_save_res = png_res.and(meta_res);
+            a.image = image::RgbaImage::new(0, 0);
+            atlas_save_res = png_res.and(leaves_res).and(meta_res);
             atlas_opt = Some(a);
         });
         s.spawn(|_| {
             anim_res = collect_animated_materials(&tex_requests, &assets);
         });
         s.spawn(|_| {
-            let font = FontRenderer::from_assets(&assets);
-            let sa = build_sign_atlas_with_assets(&grid, &assets, &font);
+            let mut sa = if grid.signs.is_empty() {
+                build_sign_atlas_with_assets(&grid, &assets, &FontRenderer::default())
+            } else {
+                let font = FontRenderer::from_assets(&assets);
+                build_sign_atlas_with_assets(&grid, &assets, &font)
+            };
             sign_save_res = crate::atlas::save_png_fast(&sa.image, &sign_png);
+            sa.image = image::RgbaImage::new(0, 0);
             sign_atlas_opt = Some(sa);
         });
         s.spawn(|_| {
@@ -1143,12 +1216,10 @@ pub fn run_export_pipeline(
     });
 
     drop(assets);
+    drop(tex_requests);
     atlas_save_res?;
     sign_save_res?;
     let atlas = atlas_opt.unwrap();
-    let leaves_atlas_png = work_dir.join("atlas_leaves.png");
-    let leaves_img = crate::atlas::build_leaves_atlas_image(&atlas, eff_foliage_quality);
-    crate::atlas::save_png_fast(&leaves_img, &leaves_atlas_png)?;
     let sign_atlas = sign_atlas_opt.unwrap();
     let (water_still_png, water_flow_png) = water_res?;
     let skybox_pngs = sky_res?;
@@ -1295,7 +1366,7 @@ pub fn run_export_pipeline(
                 c_boxes,
                 &smd_dir,
                 &asset_category,
-                eff_max_convex,
+                col_batch_limit,
                 &opts.name,
             )?;
             drop(cm);
@@ -1352,7 +1423,7 @@ pub fn run_export_pipeline(
         all_deferred_sec,
         &smd_dir,
         &asset_category,
-        eff_max_convex,
+        col_batch_limit,
         &opts.name,
     )?;
     let regional_col_count = regional_col_arts.len();
@@ -1381,14 +1452,18 @@ pub fn run_export_pipeline(
     let configured_spawn_mc = spawn::resolve_configured_spawn_mc(&grid, &opts.spawn, world_spawn_mc);
     let sky_roof_grid = compute_sky_roof_grid(&grid, origin_mc, eff_scale);
     let (span_x, span_z) = (grid.coords.size_x(), grid.coords.size_z());
+    let mod_snapshot_report = mod_snapshot.as_ref().map(|s| s.report.clone());
     drop(grid);
     drop(resolved_models);
+    drop(mod_snapshot);
     drop(atlas);
     drop(sign_atlas);
     drop(anim_lookup);
     drop(biome_colormaps);
     col_res.per_chunk.clear();
     col_res.per_chunk.shrink_to_fit();
+    col_res.native_water_voxels_bits.clear();
+    col_res.native_water_voxels_bits.shrink_to_fit();
     features.skip_mesh_bits.clear();
     features.skip_mesh_bits.shrink_to_fit();
 
@@ -1472,42 +1547,12 @@ pub fn run_export_pipeline(
     check_cancel()?;
     emit!(36, "Compiling VTF/VMT materials and StudioMDL props...");
     let t5 = Instant::now();
-    let all_cached = opts.reuse_cache
-        && !chunk_artifacts.is_empty()
-        && chunk_artifacts.iter().all(|ch| {
-            let main_mdl = addon_dir.join(&ch.model_rel_path);
-            let main_ok = !ch.qc_path.is_file()
-                || (main_mdl.is_file()
-                    && (!compiler::qc_has_collision_model(&ch.qc_path)
-                        || main_mdl.with_extension("phy").is_file())
-                    && compiler::qc_cache_signature_matches(&ch.qc_path, &main_mdl));
-            let trans_ok = match (&ch.translucent_qc_path, &ch.translucent_model_rel_path) {
-                (Some(tqc), Some(tm)) => {
-                    addon_dir.join(tm).is_file()
-                        && compiler::qc_cache_signature_matches(tqc, &addon_dir.join(tm))
-                }
-                (None, Some(tm)) => addon_dir.join(tm).is_file(),
-                _ => true,
-            };
-            let fol_ok = match (&ch.foliage_qc_path, &ch.foliage_model_rel_path) {
-                (Some(fqc), Some(fm)) => {
-                    addon_dir.join(fm).is_file()
-                        && compiler::qc_cache_signature_matches(fqc, &addon_dir.join(fm))
-                }
-                (None, Some(fm)) => addon_dir.join(fm).is_file(),
-                _ => true,
-            };
-            let extra_col_ok = ch.extra_collision_models.iter().all(|(cqc, m)| {
-                let mdl_p = addon_dir.join(m);
-                mdl_p.is_file()
-                    && mdl_p.with_extension("phy").is_file()
-                    && compiler::qc_cache_signature_matches(cqc, &mdl_p)
-            });
-            main_ok && trans_ok && fol_ok && extra_col_ok
-        });
+    let cancel_ref = opts.cancel_flag.as_deref();
 
-    let compile_mats_fn = || -> Result<(), String> {
-        compiler::compile_materials_with_options(
+    let compile_mats_fn = || -> Result<compiler::VtfCompileStats, String> {
+        let mut total = compiler::VtfCompileStats::default();
+        let t_mats = Instant::now();
+        let s1 = compiler::compile_materials_with_options_ex(
             &tools,
             &asset_category,
             &atlas_png,
@@ -1520,96 +1565,142 @@ pub fn run_export_pipeline(
             opts.reuse_cache,
             eff_ao_strength,
             eff_foliage_quality,
+            cancel_ref,
         )?;
-        compiler::compile_water_materials(
+        let s2 = compiler::compile_water_materials_ex(
             &tools,
             &asset_category,
             &water_still_png,
             &water_flow_png,
             &addon_dir,
             opts.import_to_gmod,
+            opts.reuse_cache,
+            cancel_ref,
         )?;
-        compiler::compile_cloud_fade_mask(
+        let s3 = compiler::compile_cloud_fade_mask_ex(
             &tools,
             &cloud_mask_png,
             &addon_dir,
             opts.import_to_gmod,
             opts.reuse_cache,
+            cancel_ref,
         )?;
-        compiler::compile_animated_materials(
+        let s4 = compiler::compile_animated_materials_ex(
             &tools,
             &asset_category,
             &anim_entries,
             &addon_dir,
             opts.import_to_gmod,
-        )
+            opts.reuse_cache,
+        )?;
+        for s in [s1, s2, s3, s4] {
+            total.process_spawns += s.process_spawns;
+            total.cache_hits += s.cache_hits;
+            total.dedup_hits += s.dedup_hits;
+            total.copy_ops += s.copy_ops;
+            total.bytes_written += s.bytes_written;
+            total.total_tool_wall_secs += s.total_tool_wall_secs;
+        }
+        total.wall_secs = t_mats.elapsed().as_secs_f64();
+        Ok(total)
     };
 
-    if all_cached {
-        compile_mats_fn()?;
-        compiler::stage_cached_models_to_game_dir(&addon_dir, &tools.game_dir, &chunk_artifacts)?;
-        emit!(75, "Fast rebuild (--reuse-cache): Reusing existing compiled chunk .mdl files.");
-    } else {
-        let mdl_prog_gate = Mutex::new(Instant::now());
-        let (mat_res, mdl_res) = rayon::join(compile_mats_fn, || {
-            compiler::compile_chunk_models_cached_weighted(
-                &tools,
-                &mut chunk_artifacts,
-                &addon_dir,
-                true,
-                eff_max_workers,
-                opts.reuse_cache,
-                |done, total, cached, done_w, total_w, cached_w, chunk_name| {
-                    if let Ok(mut last_t) = mdl_prog_gate.try_lock() {
-                        if done == total || last_t.elapsed().as_secs_f64() >= 1.5 {
-                            *last_t = Instant::now();
-                            let elapsed = t5.elapsed().as_secs_f64();
-                            let pct = (36 + ((done_w * 39) / total_w.max(1)) as u32).min(75);
-                            let eta_str = if done > cached && done < total && elapsed > 0.5 {
-                                let rem_w = total_w.saturating_sub(done_w) as f64;
-                                let comp_w = done_w.saturating_sub(cached_w) as f64;
-                                if comp_w > 0.0 && total_w > 0 {
-                                    let rate_w = comp_w / elapsed;
-                                    if rate_w > 0.1 {
-                                        format!(", ETA ~{:.0}s", rem_w / rate_w)
-                                    } else {
-                                        String::new()
-                                    }
+    let mdl_prog_gate = Mutex::new(Instant::now());
+    let (mat_res, mdl_res) = rayon::join(compile_mats_fn, || {
+        compiler::compile_chunk_models_cached_weighted_ex(
+            &tools,
+            &mut chunk_artifacts,
+            &addon_dir,
+            true,
+            eff_max_workers,
+            opts.reuse_cache,
+            cancel_ref,
+            |done, total, cached, done_w, total_w, cached_w, chunk_name| {
+                if let Ok(mut last_t) = mdl_prog_gate.try_lock() {
+                    if done == total || last_t.elapsed().as_secs_f64() >= 1.5 {
+                        *last_t = Instant::now();
+                        let elapsed = t5.elapsed().as_secs_f64();
+                        let pct = (36 + ((done_w * 39) / total_w.max(1)) as u32).min(75);
+                        let eta_str = if done > cached && done < total && elapsed > 0.5 {
+                            let rem_w = total_w.saturating_sub(done_w) as f64;
+                            let comp_w = done_w.saturating_sub(cached_w) as f64;
+                            if comp_w > 0.0 && total_w > 0 {
+                                let rate_w = comp_w / elapsed;
+                                if rate_w > 0.1 {
+                                    format!(", ETA ~{:.0}s", rem_w / rate_w)
                                 } else {
-                                    let rem = (total - done) as f64;
-                                    let rate = (done - cached) as f64 / elapsed;
-                                    if rate > 0.01 {
-                                        format!(", ETA ~{:.0}s", rem / rate)
-                                    } else {
-                                        String::new()
-                                    }
+                                    String::new()
                                 }
                             } else {
-                                String::new()
-                            };
-                            let msg = format!(
-                                "StudioMDL: {}/{} models ({} cached, {:.1}s elapsed{}) [{}]",
-                                done, total, cached, elapsed, eta_str, chunk_name
-                            );
-                            if let Ok(mut g) = dbg_log.lock() {
-                                g.write_line(t_total.elapsed().as_secs_f64(), &format!("[{:>3}%] {}", pct, msg));
+                                let rem = (total - done) as f64;
+                                let rate = (done - cached) as f64 / elapsed;
+                                if rate > 0.01 {
+                                    format!(", ETA ~{:.0}s", rem / rate)
+                                } else {
+                                    String::new()
+                                }
                             }
-                            println!("[{:>3}%] {}", pct, msg);
-                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                        } else {
+                            String::new()
+                        };
+                        let msg = format!(
+                            "StudioMDL: {}/{} models ({} cached, {:.1}s elapsed{}) [{}]",
+                            done, total, cached, elapsed, eta_str, chunk_name
+                        );
+                        if let Ok(mut g) = dbg_log.lock() {
+                            g.write_line(t_total.elapsed().as_secs_f64(), &format!("[{:>3}%] {}", pct, msg));
                         }
+                        println!("[{:>3}%] {}", pct, msg);
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
                     }
-                },
-            )
-        });
-        mat_res?;
-        mdl_res?;
-    }
+                }
+            },
+        )
+    });
+    let vtf_stats = mat_res?;
+    let (_, mdl_stats) = mdl_res?;
     drop(anim_entries);
     let dt_mdl = t5.elapsed().as_secs_f64();
-    timings.push(("VTFCmd & StudioMDL".to_string(), dt_mdl));
+    timings.push(("VTFCmd (Materials)".to_string(), vtf_stats.wall_secs));
+    timings.push(("StudioMDL (Props)".to_string(), mdl_stats.wall_secs));
+    timings.push(("Stage 6 Wall (Mat+Prop)".to_string(), dt_mdl));
+    let vtf_prof = format!(
+        "[Profile] VTFCmd: wall={:.3}s spawns={} cache_hits={} dedup_hits={} copies={} bytes_written={} tool_sum={:.3}s",
+        vtf_stats.wall_secs,
+        vtf_stats.process_spawns,
+        vtf_stats.cache_hits,
+        vtf_stats.dedup_hits,
+        vtf_stats.copy_ops,
+        vtf_stats.bytes_written,
+        vtf_stats.total_tool_wall_secs
+    );
+    let mdl_prof = format!(
+        "[Profile] StudioMDL: wall={:.3}s models={} compiled={} cache_hits={} spawns={} workers={} copy_sync={:.3}s slowest={:.3}s ({}) sum={:.3}s",
+        mdl_stats.wall_secs,
+        mdl_stats.total_models,
+        mdl_stats.compiled_models,
+        mdl_stats.cache_hits,
+        mdl_stats.process_spawns,
+        mdl_stats.workers_used,
+        mdl_stats.copy_sync_secs,
+        mdl_stats.max_single_model_secs,
+        mdl_stats.slowest_model_name,
+        mdl_stats.sum_model_wall_secs
+    );
+    if let Ok(mut g) = dbg_log.lock() {
+        g.write_line(t_total.elapsed().as_secs_f64(), &vtf_prof);
+        g.write_line(t_total.elapsed().as_secs_f64(), &mdl_prof);
+    }
+    println!("{}", vtf_prof);
+    println!("{}", mdl_prof);
     emit!(
         75,
-        &format!("Compiled {} chunk models and materials in {:.2}s", chunk_artifacts.len(), dt_mdl)
+        &format!(
+            "Compiled {} chunk models and materials in {:.2}s ({} cached)",
+            chunk_artifacts.len(),
+            dt_mdl,
+            mdl_stats.cache_hits
+        )
     );
 
     // Stage 7: Build VMF
@@ -1687,6 +1778,25 @@ pub fn run_export_pipeline(
     )?;
     let chunk_count = chunk_artifacts.len();
     let door_count = features.doors.len();
+    let mut protected_cache_paths: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    protected_cache_paths.insert(atlas_png.clone());
+    protected_cache_paths.insert(leaves_atlas_png.clone());
+    protected_cache_paths.insert(atlas_meta.clone());
+    for ch in &chunk_artifacts {
+        if !ch.qc_path.as_os_str().is_empty() {
+            protected_cache_paths.insert(ch.qc_path.clone());
+        }
+        if let Some(ref p) = ch.translucent_qc_path {
+            protected_cache_paths.insert(p.clone());
+        }
+        if let Some(ref p) = ch.foliage_qc_path {
+            protected_cache_paths.insert(p.clone());
+        }
+        for (cqc, _) in &ch.extra_collision_models {
+            protected_cache_paths.insert(cqc.clone());
+        }
+    }
     drop(chunk_artifacts);
     let lights_count = features.lights.len();
     // Free remaining VMF geometry/feature buffers before spawning VBSP/VVIS/VRAD
@@ -1919,6 +2029,7 @@ pub fn run_export_pipeline(
     }
 
     emit!(99, "Creating standalone .gma addon package...");
+    let t_gma = Instant::now();
     let gma_out = addon_dir
         .parent()
         .unwrap_or(&opts.output_dir)
@@ -1954,6 +2065,22 @@ pub fn run_export_pipeline(
             (None, Some(e))
         }
     };
+    timings.push(("GMA Packing".to_string(), t_gma.elapsed().as_secs_f64()));
+
+    // Enforce bounded cache size by oldest modification time while protecting active export files.
+    let prune_stats = compiler::enforce_cache_size_limit(
+        &work_dir,
+        compiler::resolve_cache_max_bytes(),
+        &protected_cache_paths,
+    );
+    if prune_stats.evicted_files > 0 {
+        println!(
+            "[Cache] Pruned {} stale files ({:.2} MiB); remaining {:.2} MiB",
+            prune_stats.evicted_files,
+            prune_stats.evicted_bytes as f64 / (1024.0 * 1024.0),
+            prune_stats.total_bytes_after as f64 / (1024.0 * 1024.0)
+        );
+    }
 
     let total_secs = t_total.elapsed().as_secs_f64();
     let (cur_ram_mb, peak_ram_mb) = query_process_memory_mb();
@@ -2004,7 +2131,7 @@ pub fn run_export_pipeline(
         door_count,
         total_secs,
         stage_timings: timings.clone(),
-        mod_snapshot_report: mod_snapshot.as_ref().map(|s| s.report.clone()),
+        mod_snapshot_report,
     };
     let status_line = summary.status_log_line();
     emit!(

@@ -239,19 +239,30 @@ public class Exporter {
     }
 
     public static void saveScreenSettings(MinecraftClient client, ScreenSettings s) {
-        if (s == null) return;
+        saveScreenSettingsAndMcgmPath(client, s, null);
+    }
+
+    public static void saveScreenSettingsAndMcgmPath(MinecraftClient client, ScreenSettings s, String mcgmPath) {
+        if (s == null && (mcgmPath == null || mcgmPath.trim().isEmpty())) return;
         JsonObject obj = readConfigJson(client);
-        obj.addProperty("map_name", sanitizeMapName(s.mapName));
-        obj.addProperty("category", sanitizeCategory(s.category));
-        obj.addProperty("language_mode", sanitizeLanguageMode(s.languageMode));
-        obj.addProperty("lighting_style", sanitizeLightingStyle(s.lightingStyle));
-        obj.addProperty("mc_physics", s.mcPhysics);
-        obj.addProperty("hq_light", s.hqLight);
-        obj.addProperty("import_gmod", s.importGMod);
-        obj.addProperty("export_vmf", s.exportVmf);
-        obj.addProperty("capture_mod_snapshot", s.captureModSnapshot);
-        obj.addProperty("dimension", sanitizeDimensionMode(s.dimensionMode));
-        obj.addProperty("world_override", s.worldOverride != null ? s.worldOverride.trim() : "");
+        if (s != null) {
+            obj.addProperty("map_name", sanitizeMapName(s.mapName));
+            obj.addProperty("category", sanitizeCategory(s.category));
+            obj.addProperty("language_mode", sanitizeLanguageMode(s.languageMode));
+            obj.addProperty("lighting_style", sanitizeLightingStyle(s.lightingStyle));
+            obj.addProperty("mc_physics", s.mcPhysics);
+            obj.addProperty("hq_light", s.hqLight);
+            obj.addProperty("import_gmod", s.importGMod);
+            obj.addProperty("export_vmf", s.exportVmf);
+            obj.addProperty("capture_mod_snapshot", s.captureModSnapshot);
+            obj.addProperty("dimension", sanitizeDimensionMode(s.dimensionMode));
+            obj.addProperty("world_override", s.worldOverride != null ? s.worldOverride.trim() : "");
+        }
+        if (mcgmPath != null && !mcgmPath.trim().isEmpty()) {
+            String trimmed = mcgmPath.trim();
+            cachedMcgmPath = trimmed;
+            obj.addProperty("mcgm_path", trimmed);
+        }
         writeConfigJson(client, obj);
     }
 
@@ -561,102 +572,6 @@ public class Exporter {
         int maxX, int maxY, int maxZ,
         String mapName,
         String category,
-        boolean lighting,
-        boolean importGMod,
-        boolean exportVmf
-    ) {
-        return launchExport(client, minX, minY, minZ, maxX, maxY, maxZ, mapName, category, lighting, importGMod, exportVmf, null, "auto");
-    }
-
-    public static boolean launchExport(
-        MinecraftClient client,
-        int minX, int minY, int minZ,
-        int maxX, int maxY, int maxZ,
-        String mapName,
-        String category,
-        boolean lighting,
-        boolean importGMod,
-        boolean exportVmf,
-        String customMcgmPath
-    ) {
-        return launchExport(client, minX, minY, minZ, maxX, maxY, maxZ, mapName, category, lighting, importGMod, exportVmf, customMcgmPath, "auto");
-    }
-
-    public static boolean launchExport(
-        MinecraftClient client,
-        int minX, int minY, int minZ,
-        int maxX, int maxY, int maxZ,
-        String mapName,
-        String category,
-        boolean lighting,
-        boolean importGMod,
-        boolean exportVmf,
-        String customMcgmPath,
-        String explicitLang
-    ) {
-        ScreenSettings saved = loadScreenSettings(client);
-        String style = lighting ? "minecraft" : "gmod";
-        return launchExport(
-            client,
-            minX, minY, minZ,
-            maxX, maxY, maxZ,
-            mapName,
-            category,
-            style,
-            saved.mcPhysics,
-            saved.hqLight,
-            importGMod,
-            exportVmf,
-            saved.captureModSnapshot,
-            saved.dimensionMode,
-            saved.worldOverride,
-            customMcgmPath,
-            explicitLang
-        );
-    }
-
-    public static boolean launchExport(
-        MinecraftClient client,
-        int minX, int minY, int minZ,
-        int maxX, int maxY, int maxZ,
-        String mapName,
-        String category,
-        String lightingStyle,
-        boolean mcPhysics,
-        boolean hqLight,
-        boolean importGMod,
-        boolean exportVmf,
-        String dimensionMode,
-        String worldOverride,
-        String customMcgmPath,
-        String explicitLang
-    ) {
-        ScreenSettings saved = loadScreenSettings(client);
-        return launchExport(
-            client,
-            minX, minY, minZ,
-            maxX, maxY, maxZ,
-            mapName,
-            category,
-            lightingStyle,
-            mcPhysics,
-            hqLight,
-            importGMod,
-            exportVmf,
-            saved.captureModSnapshot,
-            dimensionMode,
-            worldOverride,
-            customMcgmPath,
-            explicitLang
-        );
-    }
-
-    public static boolean launchExport(
-        MinecraftClient client,
-        int minX, int minY, int minZ,
-        int maxX, int maxY, int maxZ,
-        String mapName,
-        String category,
         String lightingStyle,
         boolean mcPhysics,
         boolean hqLight,
@@ -856,7 +771,7 @@ public class Exporter {
     private static boolean isNoisyLogLine(String trimmed) {
         if (trimmed.isEmpty()) return true;
         if (PAT_NOISY_SEP.matcher(trimmed).matches()) return true;
-        if (trimmed.startsWith("minecraft:") && trimmed.contains(":")) return true;
+        if (trimmed.startsWith("minecraft:")) return true;
         if (trimmed.equals("--- Detected Unique Blocks ---") || trimmed.equals("------------------------------")) return true;
         if (trimmed.startsWith("Processing ") || trimmed.startsWith("qdir: ") || trimmed.startsWith("gamedir: ") || trimmed.startsWith("input file")) return true;
         if (trimmed.startsWith("writing ") || trimmed.startsWith("reading ") || trimmed.startsWith("model ")) return true;
@@ -1159,10 +1074,6 @@ public class Exporter {
         readerThread.start();
     }
 
-    public static boolean isExportRunning() {
-        return EXPORT_RUNNING.get();
-    }
-
     public static boolean cancelExport(MinecraftClient client, String explicitLang) {
         String lang = resolveLang(client, explicitLang);
         boolean isRu = "ru".equals(lang);
@@ -1200,29 +1111,6 @@ public class Exporter {
         String mapName,
         String category
     ) {
-        return launchGui(client, minX, minY, minZ, maxX, maxY, maxZ, mapName, category, null, "auto");
-    }
-
-    public static boolean launchGui(
-        MinecraftClient client,
-        int minX, int minY, int minZ,
-        int maxX, int maxY, int maxZ,
-        String mapName,
-        String category,
-        String customMcgmPath
-    ) {
-        return launchGui(client, minX, minY, minZ, maxX, maxY, maxZ, mapName, category, customMcgmPath, "auto");
-    }
-
-    public static boolean launchGui(
-        MinecraftClient client,
-        int minX, int minY, int minZ,
-        int maxX, int maxY, int maxZ,
-        String mapName,
-        String category,
-        String customMcgmPath,
-        String explicitLang
-    ) {
         ScreenSettings saved = loadScreenSettings(client);
         return launchGui(
             client,
@@ -1236,40 +1124,8 @@ public class Exporter {
             saved.captureModSnapshot,
             saved.dimensionMode,
             saved.worldOverride,
-            customMcgmPath,
-            explicitLang
-        );
-    }
-
-    public static boolean launchGui(
-        MinecraftClient client,
-        int minX, int minY, int minZ,
-        int maxX, int maxY, int maxZ,
-        String mapName,
-        String category,
-        String lightingStyle,
-        boolean mcPhysics,
-        boolean hqLight,
-        String dimensionMode,
-        String worldOverride,
-        String customMcgmPath,
-        String explicitLang
-    ) {
-        ScreenSettings saved = loadScreenSettings(client);
-        return launchGui(
-            client,
-            minX, minY, minZ,
-            maxX, maxY, maxZ,
-            mapName,
-            category,
-            lightingStyle,
-            mcPhysics,
-            hqLight,
-            saved.captureModSnapshot,
-            dimensionMode,
-            worldOverride,
-            customMcgmPath,
-            explicitLang
+            null,
+            "auto"
         );
     }
 

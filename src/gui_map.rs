@@ -296,11 +296,116 @@ enum DragMode {
 
 type MapApplyCallback = Box<dyn Fn(WorldCoords, Option<[f64; 3]>) + Send + Sync>;
 
+#[derive(Default)]
+struct MapGdiCache {
+    mem_dc: isize,
+    mem_bmp: isize,
+    old_bmp: isize,
+    buf_w: i32,
+    buf_h: i32,
+    bg_bar: isize,
+    bg_void: isize,
+    plate: isize,
+    handle_br: isize,
+    spawn_br: isize,
+    player_br: isize,
+    picked_br: isize,
+    sel_pen_outer: isize,
+    sel_pen_inner: isize,
+    pen_chunk: isize,
+    pen_region: isize,
+}
+
+impl MapGdiCache {
+    unsafe fn ensure_buffer(&mut self, hdc: HDC, w: i32, h: i32) -> HDC {
+        if self.mem_dc == 0 {
+            self.mem_dc = CreateCompatibleDC(hdc) as isize;
+        }
+        let mem_dc = self.mem_dc as HDC;
+        if self.mem_bmp == 0 || self.buf_w != w || self.buf_h != h {
+            if self.mem_bmp != 0 {
+                if self.old_bmp != 0 {
+                    SelectObject(mem_dc, self.old_bmp as _);
+                    self.old_bmp = 0;
+                }
+                DeleteObject(self.mem_bmp as _);
+                self.mem_bmp = 0;
+            }
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            self.old_bmp = SelectObject(mem_dc, bmp) as isize;
+            self.mem_bmp = bmp as isize;
+            self.buf_w = w;
+            self.buf_h = h;
+        }
+        mem_dc
+    }
+
+    unsafe fn ensure_tools(&mut self) {
+        if self.bg_bar == 0 {
+            self.bg_bar = CreateSolidBrush(rgb(240, 240, 240)) as isize;
+            self.bg_void = CreateSolidBrush(rgb(48, 62, 76)) as isize;
+            self.plate = CreateSolidBrush(rgb(21, 40, 60)) as isize;
+            self.handle_br = CreateSolidBrush(rgb(70, 215, 255)) as isize;
+            self.spawn_br = CreateSolidBrush(rgb(255, 208, 64)) as isize;
+            self.player_br = CreateSolidBrush(rgb(64, 232, 118)) as isize;
+            self.picked_br = CreateSolidBrush(rgb(255, 96, 224)) as isize;
+            self.sel_pen_outer = CreatePen(PS_SOLID, 5, rgb(9, 43, 75)) as isize;
+            self.sel_pen_inner = CreatePen(PS_SOLID, 3, rgb(82, 226, 255)) as isize;
+            self.pen_chunk = CreatePen(PS_SOLID, 1, rgb(52, 60, 74)) as isize;
+            self.pen_region = CreatePen(PS_SOLID, 1, rgb(92, 112, 146)) as isize;
+        }
+    }
+
+    fn destroy(&mut self) {
+        unsafe {
+            if self.mem_dc != 0 {
+                if self.old_bmp != 0 {
+                    SelectObject(self.mem_dc as HDC, self.old_bmp as _);
+                    self.old_bmp = 0;
+                }
+                if self.mem_bmp != 0 {
+                    DeleteObject(self.mem_bmp as _);
+                    self.mem_bmp = 0;
+                }
+                DeleteDC(self.mem_dc as HDC);
+                self.mem_dc = 0;
+            }
+            self.buf_w = 0;
+            self.buf_h = 0;
+            for h in [
+                &mut self.bg_bar,
+                &mut self.bg_void,
+                &mut self.plate,
+                &mut self.handle_br,
+                &mut self.spawn_br,
+                &mut self.player_br,
+                &mut self.picked_br,
+                &mut self.sel_pen_outer,
+                &mut self.sel_pen_inner,
+                &mut self.pen_chunk,
+                &mut self.pen_region,
+            ] {
+                if *h != 0 {
+                    DeleteObject(*h as _);
+                    *h = 0;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MapGdiCache {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
 struct MapWindowState {
     hwnd: isize,
     lang: UiLang,
     scale: f64,
     engine: WorldMapEngine,
+    loaded_key: Option<(PathBuf, String)>,
     viewport: MapViewport,
     picked_spawn_mc: Option<[f64; 3]>,
     drag_mode: DragMode,
@@ -309,6 +414,7 @@ struct MapWindowState {
     drag_orig_coords: WorldCoords,
     cursor_world: Option<(i32, i32)>,
     on_apply: Option<MapApplyCallback>,
+    gdi: MapGdiCache,
 }
 
 static MAP_WND_STATE: OnceLock<Mutex<Option<MapWindowState>>> = OnceLock::new();
@@ -372,16 +478,27 @@ pub fn update_preview(hwnd: HWND, world: &Path, dim: &str, coords: WorldCoords, 
     let st = guard.get_or_insert_with(|| MapWindowState {
         hwnd: hwnd as isize, lang, scale: 39.37,
         engine: WorldMapEngine::new(DEFAULT_MAX_CACHED_TILES),
+        loaded_key: None,
         viewport: MapViewport::default(), picked_spawn_mc: None, drag_mode: DragMode::None,
         drag_start_px: (0,0), drag_start_world: (0,0), drag_orig_coords: coords,
-        cursor_world: None, on_apply: None,
+        cursor_world: None, on_apply: None, gdi: MapGdiCache::default(),
     });
     st.lang = lang;
     st.picked_spawn_mc = spawn;
     if initial || reload {
-        st.engine.meta = None;
-        if !world.as_os_str().is_empty() {
-            let _ = st.engine.set_world(world, dim);
+        if world.as_os_str().is_empty() {
+            st.engine.meta = None;
+            st.loaded_key = None;
+        } else {
+            let key = (world.to_path_buf(), dim.to_string());
+            if st.loaded_key.as_ref() != Some(&key) {
+                st.engine.meta = None;
+                if st.engine.set_world(world, dim).is_ok() {
+                    st.loaded_key = Some(key);
+                } else {
+                    st.loaded_key = None;
+                }
+            }
         }
     }
     if initial || reload || st.viewport.to_coords() != coords.normalized() {
@@ -405,24 +522,35 @@ pub fn open_world_map_window(
     lang: UiLang,
     on_apply: impl Fn(WorldCoords, Option<[f64; 3]>) + Send + Sync + 'static,
 ) -> Result<(), String> {
-    let mut engine = WorldMapEngine::new(DEFAULT_MAX_CACHED_TILES);
-    engine.set_world(world_dir, dimension)?;
     let mut viewport = MapViewport::default();
     viewport.set_from_coords(initial_coords);
     let c = initial_coords.normalized();
     viewport.fit_selection(960, 590);
+    let req_key = (world_dir.to_path_buf(), dimension.to_string());
     let lock = MAP_WND_STATE.get_or_init(|| Mutex::new(None));
     let existing_hwnd = lock.lock().ok().and_then(|g| g.as_ref().map(|s| s.hwnd));
     if let Some(h) = existing_hwnd {
         if h != 0 && unsafe { IsWindow(h as HWND) } != 0 {
+            let mut set_world_err: Option<String> = None;
             if let Ok(mut guard) = lock.lock() {
                 if let Some(st) = guard.as_mut() {
-                    st.lang = lang;
-                    st.scale = scale;
-                    st.engine = engine;
-                    st.viewport = viewport;
-                    st.on_apply = Some(Box::new(on_apply));
+                    if st.loaded_key.as_ref() != Some(&req_key) {
+                        if let Err(e) = st.engine.set_world(world_dir, dimension) {
+                            set_world_err = Some(e);
+                        } else {
+                            st.loaded_key = Some(req_key.clone());
+                        }
+                    }
+                    if set_world_err.is_none() {
+                        st.lang = lang;
+                        st.scale = scale;
+                        st.viewport = viewport;
+                        st.on_apply = Some(Box::new(on_apply));
+                    }
                 }
+            }
+            if let Some(e) = set_world_err {
+                return Err(e);
             }
             unsafe {
                 sync_y_inputs(h as HWND, c.min_y, c.max_y);
@@ -434,6 +562,9 @@ pub fn open_world_map_window(
             return Ok(());
         }
     }
+
+    let mut engine = WorldMapEngine::new(DEFAULT_MAX_CACHED_TILES);
+    engine.set_world(world_dir, dimension)?;
 
     let (hinst, cls_name) = map_class();
     let title = to_wide(if lang == UiLang::Ru {
@@ -448,6 +579,7 @@ pub fn open_world_map_window(
             lang,
             scale,
             engine,
+            loaded_key: Some(req_key),
             viewport,
             picked_spawn_mc: None,
             drag_mode: DragMode::None,
@@ -456,6 +588,7 @@ pub fn open_world_map_window(
             drag_orig_coords: initial_coords.normalized(),
             cursor_world: None,
             on_apply: Some(Box::new(on_apply)),
+            gdi: MapGdiCache::default(),
         });
     }
 
@@ -477,6 +610,9 @@ pub fn open_world_map_window(
         )
     };
     if hwnd.is_null() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
         return Err("Failed creating interactive world map window".to_string());
     }
     if let Ok(mut guard) = lock.lock() {
@@ -556,20 +692,23 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
     let Some(st) = guard.as_mut() else { return };
 
     unsafe {
-        // Double buffer for flicker-free map panning/zooming
-        let mem_dc = CreateCompatibleDC(hdc);
-        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-        let old_bmp = SelectObject(mem_dc, mem_bmp);
+        // Double buffer for flicker-free map panning/zooming (reused across paints)
+        let mem_dc = st.gdi.ensure_buffer(hdc, w, h);
+        st.gdi.ensure_tools();
+        let bg_bar = st.gdi.bg_bar as _;
+        let bg_void = st.gdi.bg_void as _;
 
         // Background fills (toolbar, map void, status bar)
-        let bg_bar = CreateSolidBrush(rgb(240, 240, 240));
-        let bg_void = CreateSolidBrush(rgb(48, 62, 76));
         let bar_rc = RECT { left: 0, top: 0, right: w, bottom: toolbar_h };
         let map_rc = RECT { left: 0, top: toolbar_h, right: w, bottom: toolbar_h + view_h };
         let st_rc = RECT { left: 0, top: toolbar_h + view_h, right: w, bottom: h };
-        FillRect(mem_dc, &bar_rc, bg_bar);
+        if toolbar_h > 0 {
+            FillRect(mem_dc, &bar_rc, bg_bar);
+        }
         FillRect(mem_dc, &map_rc, bg_void);
-        FillRect(mem_dc, &st_rc, bg_bar);
+        if status_h > 0 {
+            FillRect(mem_dc, &st_rc, bg_bar);
+        }
 
         let clip = SaveDC(mem_dc);
         IntersectClipRect(mem_dc, 0, map_rc.top, w, map_rc.bottom);
@@ -604,7 +743,6 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
             biClrImportant: 0,
         };
 
-        let pen_unloaded = CreatePen(PS_SOLID, 1, rgb(42, 48, 58));
         for rz in min_rz..=max_rz {
             for rx in min_rx..=max_rx {
                 let wx0 = (rx * REGION_BLOCKS) as f64;
@@ -643,20 +781,16 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
                     .as_ref()
                     .is_some_and(|m| m.existing_regions.contains(&(rx, rz)))
                 {
-                    let old_p = SelectObject(mem_dc, pen_unloaded);
                     let r = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
                     FrameRect(mem_dc, &r, bg_bar);
-                    SelectObject(mem_dc, old_p);
                 }
             }
         }
-        DeleteObject(pen_unloaded);
 
         // Optional chunk & region grid lines
         if st.viewport.show_chunk_grid {
             if st.viewport.blocks_per_px <= 1.25 {
-                let pen_c = CreatePen(PS_SOLID, 1, rgb(52, 60, 74));
-                let old_p = SelectObject(mem_dc, pen_c);
+                let old_p = SelectObject(mem_dc, st.gdi.pen_chunk as _);
                 let (w0x, w0z) = st.viewport.screen_to_world(0.0, 0.0, w, view_h);
                 let (w1x, w1z) = st.viewport.screen_to_world(w as f64, view_h as f64, w, view_h);
                 let cx0 = (w0x.floor() as i32).div_euclid(16) * 16;
@@ -680,11 +814,9 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
                     z += 16;
                 }
                 SelectObject(mem_dc, old_p);
-                DeleteObject(pen_c);
             }
             if st.viewport.show_region_grid {
-                let pen_r = CreatePen(PS_SOLID, 1, rgb(92, 112, 146));
-                let old_p = SelectObject(mem_dc, pen_r);
+                let old_p = SelectObject(mem_dc, st.gdi.pen_region as _);
                 for rx in min_rx..=max_rx + 1 {
                     let (sx, _) = st.viewport.world_to_screen((rx * REGION_BLOCKS) as f64, 0.0, w, view_h);
                     let px = sx.round() as i32;
@@ -698,7 +830,6 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
                     LineTo(mem_dc, w, py);
                 }
                 SelectObject(mem_dc, old_p);
-                DeleteObject(pen_r);
             }
         }
 
@@ -711,23 +842,20 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
         let y0 = toolbar_h + ry0.round() as i32;
         let x1 = rx1.round() as i32;
         let y1 = toolbar_h + ry1.round() as i32;
-        for (width, color) in [(5, rgb(9,43,75)), (3, rgb(82,226,255))] {
-            let sel_pen = CreatePen(PS_SOLID, width, color);
-            let old_p = SelectObject(mem_dc, sel_pen);
+        for sel_pen in [st.gdi.sel_pen_outer, st.gdi.sel_pen_inner] {
+            let old_p = SelectObject(mem_dc, sel_pen as _);
             MoveToEx(mem_dc, x0, y0, std::ptr::null_mut());
             LineTo(mem_dc, x1, y0);
             LineTo(mem_dc, x1, y1);
             LineTo(mem_dc, x0, y1);
             LineTo(mem_dc, x0, y0);
             SelectObject(mem_dc, old_p);
-            DeleteObject(sel_pen);
         }
-        let h_br = CreateSolidBrush(rgb(70, 215, 255));
+        let h_br = st.gdi.handle_br as _;
         for (hx, hy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
             let hr = RECT { left: hx - 4, top: hy - 4, right: hx + 4, bottom: hy + 4 };
             FillRect(mem_dc, &hr, h_br);
         }
-        DeleteObject(h_br);
 
         // Player & World spawn & Picked Spawn markers
         let font = dialog_font(hwnd);
@@ -739,8 +867,7 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
                 let (sx, sy) = st.viewport.world_to_screen(sp[0], sp[2], w, view_h);
                 let px = sx.round() as i32;
                 let py = toolbar_h + sy.round() as i32;
-                let br = CreateSolidBrush(rgb(255, 208, 64));
-                let old_b = SelectObject(mem_dc, br);
+                let old_b = SelectObject(mem_dc, st.gdi.spawn_br as _);
                 let pts = [
                     POINT { x: px, y: py - 7 },
                     POINT { x: px + 7, y: py },
@@ -749,7 +876,6 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
                 ];
                 Polygon(mem_dc, pts.as_ptr(), 4);
                 SelectObject(mem_dc, old_b);
-                DeleteObject(br);
                 SetTextColor(mem_dc, rgb(255, 230, 120));
                 let lbl = to_wide(if st.lang == UiLang::Ru { "  Спавн  " } else { "  Spawn  " });
                 TextOutW(mem_dc, px + 9, py - 7, lbl.as_ptr(), (lbl.len() - 1) as i32);
@@ -758,11 +884,9 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
                 let (sx, sy) = st.viewport.world_to_screen(pp[0], pp[2], w, view_h);
                 let px = sx.round() as i32;
                 let py = toolbar_h + sy.round() as i32;
-                let br = CreateSolidBrush(rgb(64, 232, 118));
-                let old_b = SelectObject(mem_dc, br);
+                let old_b = SelectObject(mem_dc, st.gdi.player_br as _);
                 Ellipse(mem_dc, px - 6, py - 6, px + 6, py + 6);
                 SelectObject(mem_dc, old_b);
-                DeleteObject(br);
                 SetTextColor(mem_dc, rgb(130, 255, 170));
                 let lbl = to_wide(if st.lang == UiLang::Ru { "  Игрок  " } else { "  Player  " });
                 TextOutW(mem_dc, px + 9, py - 7, lbl.as_ptr(), (lbl.len() - 1) as i32);
@@ -772,34 +896,18 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
             let (sx, sy) = st.viewport.world_to_screen(pk[0], pk[2], w, view_h);
             let px = sx.round() as i32;
             let py = toolbar_h + sy.round() as i32;
-            let br = CreateSolidBrush(rgb(255, 96, 224));
-            let old_b = SelectObject(mem_dc, br);
+            let old_b = SelectObject(mem_dc, st.gdi.picked_br as _);
             Ellipse(mem_dc, px - 5, py - 5, px + 5, py + 5);
             SelectObject(mem_dc, old_b);
-            DeleteObject(br);
         }
 
-        // Status bar text (cursor, selection size, Source Engine limit warning)
-        let est = crate::estimate_source_engine_limits(
-            sel.size_x(),
-            sel.size_y(),
-            sel.size_z(),
-            st.scale,
-            32,
-            0,
-        );
-        let cur_str = match st.cursor_world {
-            Some((cx, cz)) => format!("X:{} Z:{}", cx, cz),
-            None => "X: ?   Z: ?".to_string(),
-        };
+        // Map scale bar & overlay notices
         let ru = st.lang == UiLang::Ru;
         let blocks = [16, 32, 64, 128, 256, 512, 1024].into_iter()
             .find(|&n| n as f64 / st.viewport.blocks_per_px >= 64.).unwrap_or(1024);
         let len = (blocks as f64 / st.viewport.blocks_per_px).round() as i32;
         let y = map_rc.bottom - 16;
-        let plate = CreateSolidBrush(rgb(21,40,60));
-        FillRect(mem_dc, &RECT { left: 10, top: y-23, right: 26+len, bottom: y+8 }, plate);
-        DeleteObject(plate);
+        FillRect(mem_dc, &RECT { left: 10, top: y-23, right: 26+len, bottom: y+8 }, st.gdi.plate as _);
         FillRect(mem_dc, &RECT { left: 18, top: y, right: 18+len, bottom: y+2 }, bg_bar);
         SetTextColor(mem_dc, rgb(255,255,255));
         let scale = to_wide(&format!("{} {}",blocks, if ru { "бл." } else { "blocks" }));
@@ -826,31 +934,40 @@ fn draw_map_canvas(hwnd: HWND, hdc: HDC) {
         }
         SelectObject(mem_dc, old_f);
         RestoreDC(mem_dc, clip);
-        let old_f = SelectObject(mem_dc, font);
-        SetBkMode(mem_dc, TRANSPARENT as i32);
-        let detail = if st.engine.cached_tile_count() == 0 {
-            if ru { "Загрузка…".to_string() } else { "Loading…".to_string() }
-        } else if st.viewport.show_chunk_grid {
-            let dimension = st.engine.meta.as_ref().map(|m| m.dimension.as_str()).unwrap_or_default();
-            format!("{}    •    {} {}", dimension, st.engine.cached_chunk_count(), if ru { "чанков" } else { "chunks" })
-        } else { String::new() };
-        let status = to_wide(&format!("{}   {} × {} × {}     |     X  {} … {}      Z  {} … {}     |     {}      {}",
-            if ru { "Область" } else { "Selection" },sel.size_x(),sel.size_y(),sel.size_z(),sel.min_x,sel.max_x,sel.min_z,sel.max_z,cur_str,detail));
-        SetTextColor(mem_dc, rgb(17,55,91));
-        TextOutW(mem_dc,12,st_rc.top+5,status.as_ptr(),(status.len()-1) as i32);
-        let hint = if ru { "Выделение (ЛКМ)      Перемещение (ПКМ)      Масштаб (колесо)      Точка появления (Shift + ЛКМ)" }
-            else { "Left drag to select     •     Right drag to pan     •     Wheel to zoom     •     Shift + click to set spawn" };
-        let help = to_wide(est.warnings.first().map(String::as_str).unwrap_or(hint));
-        SetTextColor(mem_dc, if est.warnings.is_empty() {rgb(67,79,90)} else {rgb(159,64,10)});
-        TextOutW(mem_dc,12,st_rc.top+27,help.as_ptr(),(help.len()-1) as i32);
-        SelectObject(mem_dc, old_f);
-        DeleteObject(bg_bar);
-        DeleteObject(bg_void);
+        if status_h > 0 {
+            let est = crate::estimate_source_engine_limits(
+                sel.size_x(),
+                sel.size_y(),
+                sel.size_z(),
+                st.scale,
+                32,
+                0,
+            );
+            let cur_str = match st.cursor_world {
+                Some((cx, cz)) => format!("X:{} Z:{}", cx, cz),
+                None => "X: ?   Z: ?".to_string(),
+            };
+            let old_f = SelectObject(mem_dc, font);
+            SetBkMode(mem_dc, TRANSPARENT as i32);
+            let detail = if st.engine.cached_tile_count() == 0 {
+                if ru { "Загрузка…".to_string() } else { "Loading…".to_string() }
+            } else if st.viewport.show_chunk_grid {
+                let dimension = st.engine.meta.as_ref().map(|m| m.dimension.as_str()).unwrap_or_default();
+                format!("{}    •    {} {}", dimension, st.engine.cached_chunk_count(), if ru { "чанков" } else { "chunks" })
+            } else { String::new() };
+            let status = to_wide(&format!("{}   {} × {} × {}     |     X  {} … {}      Z  {} … {}     |     {}      {}",
+                if ru { "Область" } else { "Selection" },sel.size_x(),sel.size_y(),sel.size_z(),sel.min_x,sel.max_x,sel.min_z,sel.max_z,cur_str,detail));
+            SetTextColor(mem_dc, rgb(17,55,91));
+            TextOutW(mem_dc,12,st_rc.top+5,status.as_ptr(),(status.len()-1) as i32);
+            let hint = if ru { "Выделение (ЛКМ)      Перемещение (ПКМ)      Масштаб (колесо)      Точка появления (Shift + ЛКМ)" }
+                else { "Left drag to select     •     Right drag to pan     •     Wheel to zoom     •     Shift + click to set spawn" };
+            let help = to_wide(est.warnings.first().map(String::as_str).unwrap_or(hint));
+            SetTextColor(mem_dc, if est.warnings.is_empty() {rgb(67,79,90)} else {rgb(159,64,10)});
+            TextOutW(mem_dc,12,st_rc.top+27,help.as_ptr(),(help.len()-1) as i32);
+            SelectObject(mem_dc, old_f);
+        }
 
         BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        DeleteObject(mem_bmp);
-        DeleteDC(mem_dc);
     }
 }
 
@@ -964,38 +1081,56 @@ unsafe extern "system" fn map_wnd_proc(
             let (mx, my) = get_xy(lparam);
             let (vw, vh) = get_view_wh();
             let mut need_redraw = false;
+            let mut status_only_redraw = false;
             if let Some(lock) = map_state(hwnd).get() {
                 if let Ok(mut g) = lock.lock() {
                     if let Some(st) = g.as_mut() {
                         let (wx, wz) = st.viewport.screen_to_world(mx as f64, (my - toolbar_h) as f64, vw, vh);
                         let bx = wx.floor() as i32;
                         let bz = wz.floor() as i32;
+                        let prev_cursor = st.cursor_world;
                         st.cursor_world = Some((bx, bz));
+                        let cursor_changed = st.cursor_world != prev_cursor;
                         match st.drag_mode {
                             DragMode::Pan => {
                                 let dx = (mx - st.drag_start_px.0) as f64;
                                 let dy = (my - st.drag_start_px.1) as f64;
-                                st.viewport.pan_by_pixels(dx, dy);
-                                st.drag_start_px = (mx, my);
-                                need_redraw = true;
+                                if dx != 0.0 || dy != 0.0 {
+                                    st.viewport.pan_by_pixels(dx, dy);
+                                    st.drag_start_px = (mx, my);
+                                    need_redraw = true;
+                                } else if status_h > 0 && cursor_changed {
+                                    status_only_redraw = true;
+                                }
                             }
                             DragMode::NewSelection => {
+                                let prev_sel = st.viewport.to_coords();
                                 st.viewport.sel_min_x = st.drag_start_world.0.min(bx);
                                 st.viewport.sel_max_x = st.drag_start_world.0.max(bx);
                                 st.viewport.sel_min_z = st.drag_start_world.1.min(bz);
                                 st.viewport.sel_max_z = st.drag_start_world.1.max(bz);
-                                need_redraw = true;
+                                if st.viewport.to_coords() != prev_sel {
+                                    need_redraw = true;
+                                } else if status_h > 0 && cursor_changed {
+                                    status_only_redraw = true;
+                                }
                             }
                             DragMode::MoveSelection => {
+                                let prev_sel = st.viewport.to_coords();
                                 let dx = bx - st.drag_start_world.0;
                                 let dz = bz - st.drag_start_world.1;
                                 st.viewport.sel_min_x = st.drag_orig_coords.min_x + dx;
                                 st.viewport.sel_max_x = st.drag_orig_coords.max_x + dx;
                                 st.viewport.sel_min_z = st.drag_orig_coords.min_z + dz;
                                 st.viewport.sel_max_z = st.drag_orig_coords.max_z + dz;
-                                need_redraw = true;
+                                if st.viewport.to_coords() != prev_sel {
+                                    need_redraw = true;
+                                } else if status_h > 0 && cursor_changed {
+                                    status_only_redraw = true;
+                                }
                             }
                             DragMode::ResizeHandle(h) => {
+                                let prev_sel = st.viewport.to_coords();
                                 let o = st.drag_orig_coords;
                                 match h {
                                     SelectionHandle::Left => st.viewport.sel_min_x = bx.min(o.max_x),
@@ -1020,10 +1155,16 @@ unsafe extern "system" fn map_wnd_proc(
                                     }
                                     _ => {}
                                 }
-                                need_redraw = true;
+                                if st.viewport.to_coords() != prev_sel {
+                                    need_redraw = true;
+                                } else if status_h > 0 && cursor_changed {
+                                    status_only_redraw = true;
+                                }
                             }
                             DragMode::None | DragMode::PickSpawn => {
-                                need_redraw = true;
+                                if status_h > 0 && cursor_changed {
+                                    status_only_redraw = true;
+                                }
                             }
                         }
                     }
@@ -1031,6 +1172,14 @@ unsafe extern "system" fn map_wnd_proc(
             }
             if need_redraw {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+            } else if status_only_redraw {
+                let st_rc = RECT {
+                    left: 0,
+                    top: toolbar_h + vh,
+                    right: vw,
+                    bottom: toolbar_h + vh + status_h,
+                };
+                InvalidateRect(hwnd, &st_rc, 0);
             }
             0
         }
@@ -1155,8 +1304,10 @@ unsafe extern "system" fn map_wnd_proc(
             if let Some(lock) = map_state(hwnd).get() {
                 if let Ok(mut g) = lock.lock() {
                     if let Some(st) = g.as_mut() {
+                        st.gdi.destroy();
                         st.hwnd = 0;
                     }
+                    *g = None;
                 }
             }
             0
@@ -1773,9 +1924,7 @@ unsafe extern "system" fn studio_wnd_proc(
         WM_DESTROY => {
             if let Some(lock) = STUDIO_STATE.get() {
                 if let Ok(mut g) = lock.lock() {
-                    if let Some(st) = g.as_mut() {
-                        st.hwnd = 0;
-                    }
+                    *g = None;
                 }
             }
             0
@@ -1784,9 +1933,7 @@ unsafe extern "system" fn studio_wnd_proc(
     }
 }
 
-/// Helper to keep `set_ctrl_text` available for map coordinate sync.
-#[allow(dead_code)]
-pub fn sync_y_inputs(hwnd: HWND, min_y: i32, max_y: i32) {
+fn sync_y_inputs(hwnd: HWND, min_y: i32, max_y: i32) {
     set_ctrl_text(hwnd, MAP_ID_EDIT_MINY, &min_y.to_string());
     set_ctrl_text(hwnd, MAP_ID_EDIT_MAXY, &max_y.to_string());
 }

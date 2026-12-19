@@ -122,7 +122,6 @@ pub const ID_COMBO_PRESET: i32 = 1029;
 pub const ID_PROGRESS: i32 = 1030;
 pub const ID_LOG: i32 = 1031;
 pub const ID_BTN_START: i32 = 1040;
-pub const ID_BTN_LANG: i32 = 1041;
 pub const ID_BTN_STOP: i32 = 1042;
 pub const ID_BTN_CLEAR: i32 = 1043;
 pub const ID_BTN_RAD_32: i32 = 1044;
@@ -144,7 +143,6 @@ const ID_PACK_AUTO: i32 = 1064;
 const ID_PACK_OFF: i32 = 1065;
 const ID_ANALYZE: i32 = 1066;
 const ID_BTN_WORLD_MAP: i32 = 1067;
-const ID_BTN_PROJECT: i32 = 1068;
 const ID_BTN_STUDIO: i32 = 1069;
 const ID_PREVIEW: i32 = 1073;
 const ID_COORD_TOGGLE: i32 = 1074;
@@ -170,8 +168,6 @@ pub const ID_GRP_META: i32 = 1102;
 pub const ID_GRP_OPTS: i32 = 1103;
 pub const ID_GRP_ADV: i32 = 1104;
 pub const ID_LBL_WORLD: i32 = 1201;
-#[allow(dead_code)]
-pub const ID_LBL_SAVES: i32 = 1202;
 pub const ID_LBL_COORDS_MIN: i32 = 1203;
 pub const ID_LBL_COORDS_MAX: i32 = 1204;
 pub const ID_LBL_NAME: i32 = 1205;
@@ -183,16 +179,7 @@ pub const ID_LBL_STATUS: i32 = 1210;
 pub const ID_LBL_DIM: i32 = 1211;
 pub const ID_LBL_SCALE: i32 = 1212;
 pub const ID_LBL_PRESET: i32 = 1213;
-#[allow(dead_code)]
-pub const ID_LBL_RADIUS: i32 = 1214;
 pub const ID_LBL_SEL_INFO: i32 = 1215;
-pub const ID_LBL_TITLE: i32 = 1216;
-#[allow(dead_code)]
-pub const ID_LBL_STEP_WORLD: i32 = 1217;
-#[allow(dead_code)]
-pub const ID_LBL_STEP_AREA: i32 = 1218;
-#[allow(dead_code)]
-pub const ID_LBL_STEP_MAP: i32 = 1219;
 pub const ID_LBL_LOG_HDR: i32 = 1220;
 pub const ID_LBL_INSTANCE: i32 = 1221;
 pub const ID_LBL_WORLD_ROW: i32 = 1222;
@@ -201,11 +188,12 @@ const WM_APP_DONE: u32 = WM_APP + 2;
 type DoneMessagePayload = Result<(String, crate::ExportOutcomeStatus), String>;
 const WM_APP_AUTOSTART: u32 = WM_APP + 3;
 const WM_APP_WORLDS_READY: u32 = WM_APP + 4;
+const WM_APP_CUSTOM_INSTANCE_NONE: u32 = WM_APP + 5;
 const ID_TIMER_LOG: usize = 1;
 const ID_TIMER_ANIM: usize = 2;
 
 pub const GUI_REGULAR_FONT_FACE: &str = "Segoe UI";
-#[allow(dead_code)]
+#[cfg(test)]
 pub const GUI_BOLD_FONT_FACE: &str = "Bahnschrift SemiBold";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +202,7 @@ pub enum UiLang {
     En,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlVisualKind {
     PrimaryButton,
@@ -306,7 +294,7 @@ pub fn scale_px(px: i32, dpi: u32) -> i32 {
     ((((px as i64) * (eff as i64)) + 48) / 96) as i32
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn classify_button_kind(id: i32) -> ControlVisualKind {
     match id {
         ID_BTN_START => ControlVisualKind::PrimaryButton,
@@ -441,7 +429,7 @@ pub const ADVANCED_ONLY_CONTROLS: &[i32] = &[
     ID_BTN_COPY_MAP,
 ];
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn is_advanced_only_control(id: i32) -> bool {
     ADVANCED_ONLY_CONTROLS.contains(&id)
 }
@@ -709,8 +697,6 @@ pub fn tr_text(lang: UiLang, key: &str) -> &'static str {
         (UiLang::En, "pack_off") => "Off",
         (UiLang::Ru, "lbl_scale") => "Масштаб:",
         (UiLang::En, "lbl_scale") => "Scale:",
-        (UiLang::Ru, "lbl_radius") => "Радиус:",
-        (UiLang::En, "lbl_radius") => "Radius:",
         (UiLang::Ru, "lbl_name") => "Имя модели:",
         (UiLang::En, "lbl_name") => "Model name:",
         (UiLang::Ru, "lbl_cat") => "Категория:",
@@ -877,7 +863,6 @@ impl ThemeBrushes {
 #[derive(Default, Clone, Copy)]
 struct ThemeFonts {
     regular: isize,
-    title: isize,
     bold: isize,
     log: isize,
 }
@@ -908,22 +893,6 @@ impl ThemeFonts {
             } else {
                 GetStockObject(DEFAULT_GUI_FONT) as isize
             };
-            let title = CreateFontW(
-                -scale_px(20, dpi),
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                face.as_ptr(),
-            );
             let bold = CreateFontW(
                 -scale_px(13, dpi),
                 0,
@@ -958,7 +927,6 @@ impl ThemeFonts {
             );
             Self {
                 regular: eff_reg,
-                title: if !title.is_null() { title as isize } else { eff_reg },
                 bold: if !bold.is_null() { bold as isize } else { eff_reg },
                 log: if !log.is_null() { log as isize } else { eff_reg },
             }
@@ -968,9 +936,9 @@ impl ThemeFonts {
     fn destroy(&mut self) {
         unsafe {
             let def = GetStockObject(DEFAULT_GUI_FONT) as isize;
-            let mut deleted = [0isize; 4];
+            let mut deleted = [0isize; 3];
             let mut count = 0usize;
-            for f in [&mut self.regular, &mut self.title, &mut self.bold, &mut self.log] {
+            for f in [&mut self.regular, &mut self.bold, &mut self.log] {
                 let handle = *f;
                 *f = 0;
                 if handle != 0 && handle != def && !deleted[..count].contains(&handle) {
@@ -1099,6 +1067,7 @@ struct GuiState {
     last_auto_map_name: Option<String>,
     model_name_manually_edited: bool,
     suppress_name_sync: bool,
+    suppress_coord_sync: bool,
     cli_chunk_size: Option<usize>,
     cli_max_workers: Option<usize>,
     cli_max_convex: Option<usize>,
@@ -1912,7 +1881,6 @@ fn apply_language(lang: UiLang, busy: bool, status_key: &'static str, custom_sta
         .map(|s| s.layout_mode)
         .unwrap_or_default();
     let map = [
-        (ID_LBL_TITLE, "ui_title"),
         (ID_GRP_SRC, "step_world"),
         (ID_LBL_INSTANCE, "lbl_instance"),
         (ID_LBL_WORLD_ROW, "lbl_world_row"),
@@ -1947,10 +1915,8 @@ fn apply_language(lang: UiLang, busy: bool, status_key: &'static str, custom_sta
         (ID_CHK_VMF_BRUSHES, "chk_brushes"),
         (ID_BTN_BROWSE_WORLD, "btn_browse"),
         (ID_BTN_BROWSE_OUT, "btn_browse"),
-        (ID_BTN_LANG, "btn_lang"),
         (ID_BTN_WORLD_MAP, "btn_world_map"),
         (ID_COORD_TOGGLE, "coordinates"),
-        (ID_BTN_PROJECT, "btn_project"),
         (ID_BTN_STUDIO, "btn_studio"),
         (ID_ANALYZE, "analyze"),
         (ID_BTN_STOP, "btn_stop"),
@@ -2601,6 +2567,11 @@ fn sync_preset_from_checkboxes_ui() {
 }
 
 fn set_coord_boxes(x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32) {
+    if let Some(lock) = GUI_STATE.get() {
+        if let Ok(mut st) = lock.lock() {
+            st.suppress_coord_sync = true;
+        }
+    }
     let pairs = [
         (ID_EDIT_COORD_X1, x1),
         (ID_EDIT_COORD_Y1, y1),
@@ -2612,6 +2583,22 @@ fn set_coord_boxes(x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32) {
     for (id, val) in pairs {
         if let Some(h) = get_ctrl_hwnd(id) {
             set_ctrl_text(h, &val.to_string());
+        }
+    }
+    let lang = if let Some(lock) = GUI_STATE.get() {
+        if let Ok(mut st) = lock.lock() {
+            st.suppress_coord_sync = false;
+            st.lang
+        } else {
+            UiLang::En
+        }
+    } else {
+        UiLang::En
+    };
+    update_selection_info_label(lang);
+    if let Some(handles) = GUI_HANDLES.get() {
+        unsafe {
+            SetTimer(handles.hwnd as HWND, ID_TIMER_PREVIEW, 80, None);
         }
     }
 }
@@ -3604,7 +3591,6 @@ fn apply_fonts_to_all_controls(fonts: ThemeFonts, dpi: u32) {
     };
     for (&id, &h) in &handles.controls {
         let f = match id {
-            ID_LBL_TITLE => fonts.title,
             ID_LBL_LOG_HDR => fonts.bold,
             ID_LOG => fonts.log,
             _ => fonts.regular,
@@ -3889,7 +3875,7 @@ unsafe extern "system" fn wnd_proc(
             }
             let ctrl_id = GetDlgCtrlID(ctrl as HWND);
             let text_col = match ctrl_id {
-                ID_LBL_TITLE | ID_LBL_SEL_INFO => rgb(0, 86, 145),
+                ID_LBL_SEL_INFO => rgb(0, 86, 145),
                 ID_LBL_STATUS => pal.text_secondary,
                 _ => pal.text_primary,
             };
@@ -3961,11 +3947,14 @@ unsafe extern "system" fn wnd_proc(
                         | ID_EDIT_COORD_Z2
                 )
             {
-                let lang = GUI_STATE
+                let (suppressed, lang) = GUI_STATE
                     .get()
                     .and_then(|l| l.try_lock().ok())
-                    .map(|s| s.lang)
-                    .unwrap_or(UiLang::En);
+                    .map(|s| (s.suppress_coord_sync, s.lang))
+                    .unwrap_or((false, UiLang::En));
+                if suppressed {
+                    return 0;
+                }
                 update_selection_info_label(lang);
                 SetTimer(hwnd, ID_TIMER_PREVIEW, 80, None);
                 return 0;
@@ -4008,26 +3997,6 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if code == EN_CHANGE && id == ID_EDIT_WORLD {
-                let world_text = get_ctrl_hwnd(ID_EDIT_WORLD)
-                    .map(|h| get_ctrl_text(h).trim().to_string())
-                    .unwrap_or_default();
-                let new_anchor = if !world_text.is_empty() {
-                    let p = Path::new(&world_text);
-                    if p.join("level.dat").is_file() {
-                        crate::anvil::read_level_spawn(p).map(|sp| {
-                            [sp[0].round() as i32, sp[1].round() as i32, sp[2].round() as i32]
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(lock) = GUI_STATE.get() {
-                    if let Ok(mut st) = lock.try_lock() {
-                        st.anchor_center = new_anchor;
-                    }
-                }
                 return 0;
             }
 
@@ -4092,43 +4061,48 @@ unsafe extern "system" fn wnd_proc(
                     .unwrap_or(UiLang::En);
                 if let Some(dir) = browse_folder(hwnd, tr_text(lang, "browse_instance"), None) {
                     let clean_dir = crate::instances::strip_windows_verbatim_prefix(&dir);
-                    let probed = crate::instances::scan_custom_dir(&clean_dir);
-                    if probed.is_empty() {
-                        let msg = tr_text(lang, "instances_added_none");
-                        if let Some(lock) = GUI_STATE.get() {
-                            if let Ok(mut st) = lock.lock() {
-                                st.custom_status_text = Some(msg.to_string());
-                            }
-                        }
-                        if let Some(hl) = get_ctrl_hwnd(ID_LBL_STATUS) {
-                            set_ctrl_text(hl, msg);
-                        }
-                        return 0;
-                    }
-                    let first_saves = probed[0].saves_dir.to_string_lossy().into_owned();
                     let (cfg_path, extra_dirs) = {
                         let Some(lock) = GUI_STATE.get() else { return 0 };
-                        let Ok(mut st) = lock.lock() else { return 0 };
+                        let Ok(st) = lock.lock() else { return 0 };
+                        (st.config_path.clone(), st.custom_instance_dirs.clone())
+                    };
+                    let bg_hwnd = hwnd as isize;
+                    std::thread::spawn(move || {
+                        let probed = crate::instances::scan_custom_dir(&clean_dir);
+                        if probed.is_empty() {
+                            let _ = PostMessageW(bg_hwnd as HWND, WM_APP_CUSTOM_INSTANCE_NONE, 0, 0);
+                            return;
+                        }
+                        let first_saves = probed[0].saves_dir.to_string_lossy().into_owned();
+                        let mut merged_dirs = extra_dirs;
                         let low = clean_dir.to_string_lossy().to_lowercase();
-                        if !st
-                            .custom_instance_dirs
+                        if !merged_dirs
                             .iter()
                             .any(|p| p.to_string_lossy().to_lowercase() == low)
                         {
-                            st.custom_instance_dirs.push(clean_dir);
+                            merged_dirs.push(clean_dir.clone());
                         }
-                        st.pending_saved_instance_saves = Some(first_saves);
-                        (st.config_path.clone(), st.custom_instance_dirs.clone())
-                    };
-                    save_gui_state();
-                    let bg_hwnd = hwnd as isize;
-                    std::thread::spawn(move || {
+                        let mut added_dir = Some(clean_dir);
+                        if let Some(lock) = GUI_STATE.get() {
+                            if let Ok(mut st) = lock.lock() {
+                                if let Some(d) = added_dir.take() {
+                                    if !st
+                                        .custom_instance_dirs
+                                        .iter()
+                                        .any(|p| p.to_string_lossy().to_lowercase() == low)
+                                    {
+                                        st.custom_instance_dirs.push(d);
+                                    }
+                                }
+                                st.pending_saved_instance_saves = Some(first_saves);
+                            }
+                        }
                         let found = crate::instances::discover_all_instances(
                             cfg_path.as_deref(),
-                            &extra_dirs,
+                            &merged_dirs,
                         );
                         let ptr = Box::into_raw(Box::new(found));
-                        if PostMessageW(bg_hwnd as HWND, WM_APP_WORLDS_READY, 0, ptr as isize) == 0 {
+                        if PostMessageW(bg_hwnd as HWND, WM_APP_WORLDS_READY, 1, ptr as isize) == 0 {
                             drop(Box::from_raw(ptr));
                         }
                     });
@@ -4372,23 +4346,6 @@ unsafe extern "system" fn wnd_proc(
                 shell_open_target(hwnd, &url);
                 return 0;
             }
-            if id == ID_BTN_LANG && code == BN_CLICKED {
-                let (new_lang, busy, status_key, custom_status, preset) = {
-                    let Some(lock) = GUI_STATE.get() else { return 0 };
-                    let Ok(mut st) = lock.lock() else { return 0 };
-                    st.lang = if st.lang == UiLang::Ru { UiLang::En } else { UiLang::Ru };
-                    (
-                        st.lang,
-                        st.busy,
-                        st.status_key,
-                        st.custom_status_text.clone(),
-                        st.build_preset.clone(),
-                    )
-                };
-                apply_language(new_lang, busy, status_key, custom_status.as_deref(), &preset);
-                install_main_menu_bar(hwnd, new_lang);
-                return 0;
-            }
             if id == MENU_LANG_RU || id == MENU_LANG_EN {
                 let target_lang = if id == MENU_LANG_RU { UiLang::Ru } else { UiLang::En };
                 let (changed, busy, status_key, custom_status, preset) = {
@@ -4413,10 +4370,6 @@ unsafe extern "system" fn wnd_proc(
             }
             if (id == ID_BTN_WORLD_MAP && code == BN_CLICKED) || id == MENU_SETTINGS_WORLD_MAP {
                 handle_open_world_map(hwnd);
-                return 0;
-            }
-            if id == ID_BTN_PROJECT && code == BN_CLICKED {
-                handle_project_menu(hwnd);
                 return 0;
             }
             if (id == ID_BTN_STUDIO && code == BN_CLICKED) || id == MENU_SETTINGS_MAP {
@@ -4463,6 +4416,28 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam == ID_TIMER_PREVIEW || wparam == ID_TIMER_WORLD {
                 KillTimer(hwnd, wparam);
+                if wparam == ID_TIMER_WORLD {
+                    let world_text = get_ctrl_hwnd(ID_EDIT_WORLD)
+                        .map(|h| get_ctrl_text(h).trim().to_string())
+                        .unwrap_or_default();
+                    let new_anchor = if !world_text.is_empty() {
+                        let p = Path::new(&world_text);
+                        if p.join("level.dat").is_file() {
+                            crate::anvil::read_level_spawn(p).map(|sp| {
+                                [sp[0].round() as i32, sp[1].round() as i32, sp[2].round() as i32]
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(lock) = GUI_STATE.get() {
+                        if let Ok(mut st) = lock.try_lock() {
+                            st.anchor_center = new_anchor;
+                        }
+                    }
+                }
                 refresh_preview(wparam == ID_TIMER_WORLD);
                 return 0;
             }
@@ -4475,7 +4450,27 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
         }
+        WM_APP_CUSTOM_INSTANCE_NONE => {
+            let lang = GUI_STATE
+                .get()
+                .and_then(|l| l.lock().ok())
+                .map(|s| s.lang)
+                .unwrap_or(UiLang::En);
+            let msg = tr_text(lang, "instances_added_none");
+            if let Some(lock) = GUI_STATE.get() {
+                if let Ok(mut st) = lock.lock() {
+                    st.custom_status_text = Some(msg.to_string());
+                }
+            }
+            if let Some(hl) = get_ctrl_hwnd(ID_LBL_STATUS) {
+                set_ctrl_text(hl, msg);
+            }
+            return 0;
+        }
         WM_APP_WORLDS_READY => {
+            if wparam == 1 {
+                save_gui_state();
+            }
             let ptr = lparam as *mut Vec<crate::instances::MinecraftInstance>;
             if !ptr.is_null() {
                 let found_instances = *Box::from_raw(ptr);
@@ -4694,6 +4689,8 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             KillTimer(hwnd, ID_TIMER_LOG);
             KillTimer(hwnd, ID_TIMER_ANIM);
+            KillTimer(hwnd, ID_TIMER_PREVIEW);
+            KillTimer(hwnd, ID_TIMER_WORLD);
             PostQuitMessage(0);
             return 0;
         }
@@ -4749,9 +4746,6 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
             hIconSm: std::ptr::null_mut(),
         };
         RegisterClassExW(&wc);
-
-        let initial_pal = light_palette();
-        let initial_brushes = ThemeBrushes::create(&initial_pal);
 
         let initial_mode = GuiLayoutMode {
             show_advanced: saved_state
@@ -4813,9 +4807,8 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
             );
         }
 
-        let fonts = ThemeFonts::create(initial_dpi);
+        let mut fonts = ThemeFonts::create(initial_dpi);
         let eff_font = fonts.regular;
-        let eff_title_font = fonts.title;
         let eff_bold_font = fonts.bold;
         let eff_log_font = fonts.log;
 
@@ -4848,16 +4841,16 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
         let lbl_hid = WS_CHILD | WS_CLIPSIBLINGS;
 
         let preview = crate::gui_map::create_preview(hwnd, ID_PREVIEW);
-        if preview.is_null() { return Err("Cannot create world preview".into()); }
+        if preview.is_null() {
+            fonts.destroy();
+            return Err("Cannot create world preview".into());
+        }
         ctrls.insert(ID_PREVIEW, preview as isize);
         add(&mut ctrls, "BUTTON", tr_text(initial_lang, "coordinates"),
             btn_vis | (BS_AUTOCHECKBOX | BS_PUSHLIKE) as u32, 0, ID_COORD_TOGGLE, eff_font);
         // Top-level controls moved into native menu bar; keep hidden handles for compatibility
-        add(&mut ctrls, "STATIC", tr_text(initial_lang, "ui_title"), lbl_hid, 0, ID_LBL_TITLE, eff_title_font);
         add(&mut ctrls, "BUTTON", tr_text(initial_lang, "btn_world_map"), btn_vis, 0, ID_BTN_WORLD_MAP, eff_font);
-        add(&mut ctrls, "BUTTON", tr_text(initial_lang, "btn_project"), btn_hid, 0, ID_BTN_PROJECT, eff_font);
         add(&mut ctrls, "BUTTON", tr_text(initial_lang, "btn_studio"), btn_hid, 0, ID_BTN_STUDIO, eff_font);
-        add(&mut ctrls, "BUTTON", tr_text(initial_lang, "btn_lang"), btn_hid, 0, ID_BTN_LANG, eff_font);
 
         for (id, axis) in AXIS_IDS.into_iter().zip(["X", "Y", "Z"]) {
             add(&mut ctrls, "STATIC", axis, lbl_vis, 0, id, eff_font);
@@ -5049,7 +5042,7 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
         let _ = GUI_STATE.set(Mutex::new(GuiState {
             lang: initial_lang,
             dpi: initial_dpi,
-            brushes: initial_brushes,
+            brushes: ThemeBrushes::default(),
             fonts,
             busy: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -5070,6 +5063,7 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
             last_auto_map_name: None,
             model_name_manually_edited: false,
             suppress_name_sync: false,
+            suppress_coord_sync: false,
             cli_chunk_size: cfg.chunk_size,
             cli_max_workers: cfg.max_workers,
             cli_max_convex: cfg.max_convex,
@@ -5092,7 +5086,6 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
         layout_controls(rc.right - rc.left, rc.bottom - rc.top);
 
         // 1. Restore persisted gui_state.json
-        let mut has_world_or_coords = false;
         if let Some(ref ps) = saved_state {
             if let Some(lock) = GUI_STATE.get() {
                 if let Ok(mut st) = lock.lock() {
@@ -5136,7 +5129,6 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
                 (ps.min_x, ps.min_y, ps.min_z, ps.max_x, ps.max_y, ps.max_z)
             {
                 set_coord_boxes(x1, y1, z1, x2, y2, z2);
-                has_world_or_coords = true;
             }
             if let Some(ref dim) = ps.dimension {
                 set_dim_combo_value(dim, initial_lang);
@@ -5244,7 +5236,6 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
             sync_worlds_combo(initial_lang, Some(w));
             if cfg.coords.is_none() && cfg.startup_error.is_none() {
                 populate_from_world_path(w, true);
-                has_world_or_coords = true;
             }
         } else if let Some(ref ps) = saved_state {
             if let Some(ref wd) = ps.world_dir {
@@ -5261,7 +5252,6 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
                     st.anchor_center = Some(selection_center(norm));
                 }
             }
-            has_world_or_coords = true;
         }
         if let Some(ref dim) = cfg.dimension {
             set_dim_combo_value(dim, initial_lang);
@@ -5353,7 +5343,6 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
             }
         }
 
-        let _ = has_world_or_coords;
         sync_preset_from_checkboxes_ui();
         update_selection_info_label(initial_lang);
         if let Some(ref err) = cfg.startup_error {
@@ -5484,6 +5473,7 @@ fn read_gui_coords_or_default() -> crate::anvil::WorldCoords {
 fn write_gui_coords(c: crate::anvil::WorldCoords) {
     if let Some(mut st) = GUI_STATE.get().and_then(|lock| lock.lock().ok()) {
         st.anchor_center = Some(selection_center(c));
+        st.suppress_coord_sync = true;
     }
     let n = c.normalized();
     for (id, v) in [
@@ -5498,7 +5488,18 @@ fn write_gui_coords(c: crate::anvil::WorldCoords) {
             set_ctrl_text(h, &v.to_string());
         }
     }
-    update_selection_info_label(current_gui_lang());
+    let lang = if let Some(mut st) = GUI_STATE.get().and_then(|lock| lock.lock().ok()) {
+        st.suppress_coord_sync = false;
+        st.lang
+    } else {
+        UiLang::En
+    };
+    update_selection_info_label(lang);
+    if let Some(handles) = GUI_HANDLES.get() {
+        unsafe {
+            SetTimer(handles.hwnd as HWND, ID_TIMER_PREVIEW, 80, None);
+        }
+    }
 }
 
 pub(super) fn apply_map_pick(new_coords: crate::anvil::WorldCoords, picked_spawn: Option<[f64; 3]>) {
@@ -5779,47 +5780,6 @@ fn install_main_menu_bar(hwnd: HWND, lang: UiLang) {
             DestroyMenu(old);
         }
         DrawMenuBar(hwnd);
-    }
-}
-
-fn handle_project_menu(hwnd: HWND) {
-    let lang = current_gui_lang();
-    let ru = lang == UiLang::Ru;
-    unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let add_item = |id: i32, lbl: &str| {
-            let w = to_wide(lbl);
-            AppendMenuW(menu, MF_STRING, id as usize, w.as_ptr());
-        };
-        add_item(MENU_PROJ_NEW, if ru { "Новый проект" } else { "New project" });
-        add_item(MENU_PROJ_OPEN, if ru { "Открыть..." } else { "Open..." });
-        add_item(MENU_PROJ_SAVE, if ru { "Сохранить" } else { "Save" });
-        add_item(MENU_PROJ_SAVE_AS, if ru { "Сохранить как..." } else { "Save as..." });
-        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        add_item(MENU_PROJ_COPY_ERR, if ru { "Копировать ошибки из журнала" } else { "Copy errors from log" });
-        add_item(MENU_PROJ_SAVE_REPORT, if ru { "Сохранить отчёт сборки..." } else { "Save build report..." });
-        let recent = crate::gui_map::list_recent_projects();
-        if !recent.is_empty() {
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            for (i, rp) in recent.iter().take(10).enumerate() {
-                let lbl = rp
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("project.mcgmproj");
-                add_item(MENU_PROJ_RECENT_BASE + i as i32, lbl);
-            }
-        }
-        let mut rc: RECT = std::mem::zeroed();
-        if let Some(btn) = get_ctrl_hwnd(ID_BTN_PROJECT) {
-            GetWindowRect(btn as HWND, &mut rc);
-        } else {
-            GetWindowRect(hwnd, &mut rc);
-        }
-        TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, rc.left, rc.bottom, 0, hwnd, std::ptr::null());
-        DestroyMenu(menu);
     }
 }
 

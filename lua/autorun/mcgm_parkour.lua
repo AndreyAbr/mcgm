@@ -29,7 +29,8 @@ local function SyncLoadedMap()
         return nil
     end
 
-    if MCGM_PARKOUR.LoadedMapName ~= curMap then
+    local isSameMap = MCGM_PARKOUR.LoadedMapName == curMap
+    if not isSameMap then
         MCGM_PARKOUR.LoadedMapName = curMap
         MCGM_PARKOUR.ActiveMap = nil
         ResetAllPlayerStates()
@@ -42,6 +43,10 @@ local function SyncLoadedMap()
     if MCGM_PARKOUR.Maps[curMap] then
         MCGM_PARKOUR.ActiveMap = MCGM_PARKOUR.Maps[curMap]
         return MCGM_PARKOUR.ActiveMap
+    end
+
+    if isSameMap then
+        return nil
     end
 
     local mapFile = MAP_DIR .. curMap .. ".lua"
@@ -94,13 +99,7 @@ local function GetPlayerState(ply)
     return st
 end
 
-local function AABBOverlaps(aMin, aMax, bMin, bMax)
-    return aMin[1] <= bMax[1] and aMax[1] >= bMin[1]
-        and aMin[2] <= bMax[2] and aMax[2] >= bMin[2]
-        and aMin[3] <= bMax[3] and aMax[3] >= bMin[3]
-end
-
-local function PlayerOverlapsMarker(ply, marker)
+local function PlayerAABB(ply)
     local pos = ply:GetPos()
     local hMin, hMax
     if ply:Crouching() then
@@ -108,14 +107,22 @@ local function PlayerOverlapsMarker(ply, marker)
     else
         hMin, hMax = ply:GetHull()
     end
-    local mins = hMin or Vector(-16, -16, 0)
-    local maxs = hMax or Vector(16, 16, 72)
-    local pMin = { pos.x + mins.x, pos.y + mins.y, pos.z + mins.z }
-    local pMax = { pos.x + maxs.x, pos.y + maxs.y, pos.z + maxs.z }
-    return AABBOverlaps(pMin, pMax, marker.min, marker.max)
+    local minX = hMin and hMin.x or -16
+    local minY = hMin and hMin.y or -16
+    local minZ = hMin and hMin.z or 0
+    local maxX = hMax and hMax.x or 16
+    local maxY = hMax and hMax.y or 16
+    local maxZ = hMax and hMax.z or 72
+    return pos.x + minX, pos.y + minY, pos.z + minZ, pos.x + maxX, pos.y + maxY, pos.z + maxZ
 end
 
-local function TryValidateGroundCandidate(ply, candidate, mins, maxs, scale)
+local function AABBOverlapsScalars(ax0, ay0, az0, ax1, ay1, az1, bMin, bMax)
+    return ax0 <= bMax[1] and ax1 >= bMin[1]
+        and ay0 <= bMax[2] and ay1 >= bMin[2]
+        and az0 <= bMax[3] and az1 >= bMin[3]
+end
+
+local function TryValidateGroundCandidate(candidate, mins, maxs, scale)
     local startOffsets = { 0.25 * scale, 0.0 }
     local downDist = 2.6 * scale
     local traceFilter = function(ent)
@@ -195,7 +202,7 @@ local function FindSafeCheckpointPos(ply, marker, scale)
     end
 
     for _, cand in ipairs(candidates) do
-        local safePos = TryValidateGroundCandidate(ply, cand, mins, maxs, S)
+        local safePos = TryValidateGroundCandidate(cand, mins, maxs, S)
         if safePos then
             return safePos
         end
@@ -305,19 +312,23 @@ hook.Add("Think", "MCGM_ParkourCheckMarkers", function()
     end
 
     local scale = tonumber(mapCfg.scale) or 39.37
-    for _, ply in ipairs(player.GetAll()) do
-        local mt = IsValid(ply) and ply:GetMoveType() or MOVETYPE_NONE
-        if IsValid(ply) and ply:Alive() and not ply:InVehicle() and (mt == MOVETYPE_WALK or mt == MOVETYPE_LADDER) and ply:GetObserverMode() == OBS_MODE_NONE then
-            local state = GetPlayerState(ply)
-            for _, marker in ipairs(mapCfg.markers) do
-                local isIn = PlayerOverlapsMarker(ply, marker)
-                local wasIn = state.inside[marker.id] == true
-                if isIn and not wasIn then
-                    state.inside[marker.id] = true
-                    HandleMarkerEnter(ply, marker, state, scale)
-                elseif not isIn and wasIn then
-                    state.inside[marker.id] = nil
-                    state.warnedInvalid[marker.id] = nil
+    local iterPlayers = player.Iterator or function() return ipairs(player.GetAll()) end
+    for _, ply in iterPlayers() do
+        if IsValid(ply) and ply:Alive() and not ply:InVehicle() then
+            local mt = ply:GetMoveType()
+            if (mt == MOVETYPE_WALK or mt == MOVETYPE_LADDER) and ply:GetObserverMode() == OBS_MODE_NONE then
+                local state = GetPlayerState(ply)
+                local ax0, ay0, az0, ax1, ay1, az1 = PlayerAABB(ply)
+                for _, marker in ipairs(mapCfg.markers) do
+                    local isIn = AABBOverlapsScalars(ax0, ay0, az0, ax1, ay1, az1, marker.min, marker.max)
+                    local wasIn = state.inside[marker.id] == true
+                    if isIn and not wasIn then
+                        state.inside[marker.id] = true
+                        HandleMarkerEnter(ply, marker, state, scale)
+                    elseif not isIn and wasIn then
+                        state.inside[marker.id] = nil
+                        state.warnedInvalid[marker.id] = nil
+                    end
                 end
             end
         end

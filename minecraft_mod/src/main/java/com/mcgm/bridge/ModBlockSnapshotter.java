@@ -13,6 +13,7 @@ import net.fabricmc.fabric.api.renderer.v1.mesh.QuadView;
 import net.fabricmc.fabric.api.renderer.v1.model.FabricBakedModel;
 import net.fabricmc.fabric.api.renderer.v1.model.SpriteFinder;
 import net.fabricmc.fabric.api.renderer.v1.render.RenderContext;
+import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.entity.BlockEntity;
 import net.minecraft.block.entity.BlockEntityType;
@@ -45,8 +46,11 @@ import net.minecraft.util.math.random.Random;
 import net.minecraft.util.shape.VoxelShape;
 import net.minecraft.world.BlockRenderView;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.ChunkSection;
+import net.minecraft.world.chunk.WorldChunk;
 import org.joml.Vector3f;
 
+import java.io.BufferedWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -65,6 +69,7 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -90,6 +95,30 @@ public final class ModBlockSnapshotter {
     public static final String COORD_SYSTEM = "mc_world_y_up_rhs";
 
     private static final Pattern LAYER_TEX_PATTERN = Pattern.compile("texture\\[([^\\s\\],]+)");
+    private static final Direction[] DIRECTIONS = Direction.values();
+    private static final Field SPRITE_MIPS_FIELD;
+    private static final Field SPRITE_IMG_FIELD;
+    static {
+        Field mipsF = null;
+        Field imgF = null;
+        for (Field f : SpriteContents.class.getDeclaredFields()) {
+            if (mipsF == null && f.getType() == NativeImage[].class) {
+                try {
+                    f.setAccessible(true);
+                    mipsF = f;
+                } catch (Throwable ignored) {
+                }
+            } else if (imgF == null && f.getType() == NativeImage.class) {
+                try {
+                    f.setAccessible(true);
+                    imgF = f;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        SPRITE_MIPS_FIELD = mipsF;
+        SPRITE_IMG_FIELD = imgF;
+    }
     private static final byte[] FALLBACK_PNG_16X16 = buildFallbackPng16x16();
 
     private ModBlockSnapshotter() {
@@ -342,18 +371,6 @@ public final class ModBlockSnapshotter {
             CaptureStatus status,
             String captureReason,
             List<CapturedTri> resolvedTriangles,
-            List<double[]> collisionBoxes
-        ) {
-            addBlock(x, y, z, blockId, hasBlockEntity, status, captureReason, resolvedTriangles, collisionBoxes, 0);
-        }
-
-        public void addBlock(
-            int x, int y, int z,
-            String blockId,
-            boolean hasBlockEntity,
-            CaptureStatus status,
-            String captureReason,
-            List<CapturedTri> resolvedTriangles,
             List<double[]> collisionBoxes,
             int luminance
         ) {
@@ -424,10 +441,14 @@ public final class ModBlockSnapshotter {
                 Files.write(absDir.resolve(tex.relPath), tex.pngBytes);
             }
             for (MeshEntry mesh : meshesByHash.values()) {
-                Files.writeString(absDir.resolve(mesh.relPath), serializeMeshJson(mesh), StandardCharsets.UTF_8);
+                try (BufferedWriter bw = Files.newBufferedWriter(absDir.resolve(mesh.relPath), StandardCharsets.UTF_8)) {
+                    writeMeshJson(bw, mesh);
+                }
             }
             Path manifestPath = absDir.resolve("manifest.json");
-            Files.writeString(manifestPath, serializeManifestJson(), StandardCharsets.UTF_8);
+            try (BufferedWriter bw = Files.newBufferedWriter(manifestPath, StandardCharsets.UTF_8)) {
+                writeManifestJson(bw);
+            }
 
             return new SnapshotResult(
                 absDir,
@@ -442,8 +463,8 @@ public final class ModBlockSnapshotter {
             );
         }
 
-        private String serializeManifestJson() {
-            StringBuilder sb = new StringBuilder(1024 + blocks.size() * 160);
+        private void writeManifestJson(Appendable out) throws IOException {
+            StringBuilder sb = new StringBuilder(1024);
             sb.append("{\n");
             sb.append("  \"format_version\": ").append(FORMAT_VERSION).append(",\n");
             sb.append("  \"coord_system\": \"").append(COORD_SYSTEM).append("\",\n");
@@ -466,6 +487,9 @@ public final class ModBlockSnapshotter {
               .append("\"unique_textures\": ").append(texturesByHash.size()).append("},\n");
 
             sb.append("  \"textures\": [\n");
+            out.append(sb);
+            sb.setLength(0);
+
             int idx = 0;
             int total = texturesByHash.size();
             for (TextureEntry t : texturesByHash.values()) {
@@ -476,6 +500,10 @@ public final class ModBlockSnapshotter {
                   .append(", \"height\": ").append(t.height).append("}");
                 if (++idx < total) sb.append(",");
                 sb.append("\n");
+                if (sb.length() >= 16384) {
+                    out.append(sb);
+                    sb.setLength(0);
+                }
             }
             sb.append("  ],\n");
 
@@ -488,6 +516,10 @@ public final class ModBlockSnapshotter {
                   .append(", \"triangle_count\": ").append(m.triangles.size()).append("}");
                 if (++idx < total) sb.append(",");
                 sb.append("\n");
+                if (sb.length() >= 16384) {
+                    out.append(sb);
+                    sb.setLength(0);
+                }
             }
             sb.append("  ],\n");
 
@@ -518,14 +550,18 @@ public final class ModBlockSnapshotter {
                 sb.append("], \"luminance\": ").append(b.luminance).append("}");
                 if (i + 1 < blocks.size()) sb.append(",");
                 sb.append("\n");
+                if (sb.length() >= 16384) {
+                    out.append(sb);
+                    sb.setLength(0);
+                }
             }
             sb.append("  ]\n");
             sb.append("}\n");
-            return sb.toString();
+            out.append(sb);
         }
 
-        private static String serializeMeshJson(MeshEntry mesh) {
-            StringBuilder sb = new StringBuilder(128 + mesh.triangles.size() * 180);
+        private static void writeMeshJson(Appendable out, MeshEntry mesh) throws IOException {
+            StringBuilder sb = new StringBuilder(1024);
             sb.append("{\n");
             sb.append("  \"id\": ").append(jsonString(mesh.id)).append(",\n");
             sb.append("  \"triangles\": [\n");
@@ -551,10 +587,14 @@ public final class ModBlockSnapshotter {
                 sb.append("}");
                 if (i + 1 < mesh.triangles.size()) sb.append(",");
                 sb.append("\n");
+                if (sb.length() >= 16384) {
+                    out.append(sb);
+                    sb.setLength(0);
+                }
             }
             sb.append("  ]\n");
             sb.append("}\n");
-            return sb.toString();
+            out.append(sb);
         }
     }
 
@@ -651,6 +691,7 @@ public final class ModBlockSnapshotter {
         int minChunkZ = minZ >> 4;
         int maxChunkZ = maxZ >> 4;
 
+        Map<Block, Identifier> blockIdCache = new IdentityHashMap<>();
         BlockPos.Mutable mutablePos = new BlockPos.Mutable();
         for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
             int zStart = Math.max(minZ, cz << 4);
@@ -660,46 +701,72 @@ public final class ModBlockSnapshotter {
                     skippedUnloadedChunks++;
                     continue;
                 }
+                WorldChunk chunk = world.getChunk(cx, cz);
+                ChunkSection[] sections = chunk.getSectionArray();
+                int bottomSection = chunk.getBottomSectionCoord();
                 int xStart = Math.max(minX, cx << 4);
                 int xEnd = Math.min(maxX, (cx << 4) + 15);
-                for (int y = minY; y <= maxY; y++) {
-                    for (int z = zStart; z <= zEnd; z++) {
-                        for (int x = xStart; x <= xEnd; x++) {
-                            mutablePos.set(x, y, z);
-                            BlockState state = world.getBlockState(mutablePos);
-                            if (state == null || state.isAir()) {
-                                continue;
-                            }
-                            Identifier blockId = Registries.BLOCK.getId(state.getBlock());
-                            BlockEntity be = world.getBlockEntity(mutablePos);
-                            if (!shouldCaptureBlock(blockId, be)) {
-                                continue;
-                            }
+                for (int si = 0; si < sections.length; si++) {
+                    ChunkSection section = sections[si];
+                    if (section == null || section.isEmpty()) {
+                        continue;
+                    }
+                    int secBaseY = (bottomSection + si) << 4;
+                    int yStart = Math.max(minY, secBaseY);
+                    int yEnd = Math.min(maxY, secBaseY + 15);
+                    if (yStart > yEnd) {
+                        continue;
+                    }
+                    for (int y = yStart; y <= yEnd; y++) {
+                        int ly = y & 15;
+                        for (int z = zStart; z <= zEnd; z++) {
+                            int lz = z & 15;
+                            for (int x = xStart; x <= xEnd; x++) {
+                                BlockState state = section.getBlockState(x & 15, ly, lz);
+                                if (state == null || state.isAir()) {
+                                    continue;
+                                }
+                                Block block = state.getBlock();
+                                Identifier blockId = blockIdCache.get(block);
+                                if (blockId == null) {
+                                    blockId = Registries.BLOCK.getId(block);
+                                    blockIdCache.put(block, blockId);
+                                }
+                                boolean hasBe = state.hasBlockEntity();
+                                if (!hasBe && "minecraft".equals(blockId.getNamespace())) {
+                                    continue;
+                                }
+                                mutablePos.set(x, y, z);
+                                BlockEntity be = hasBe ? chunk.getBlockEntity(mutablePos) : null;
+                                if (!shouldCaptureBlock(blockId, be)) {
+                                    continue;
+                                }
 
-                            BlockCaptureOutcome outcome = captureSingleBlock(
-                                client,
-                                world,
-                                mutablePos,
-                                state,
-                                be,
-                                blockColors,
-                                beDispatcher,
-                                frapiRenderer,
-                                spriteFinder,
-                                texExtractor
-                            );
-                            List<double[]> colBoxes = extractCollisionBoxes(world, mutablePos, state);
-                            int luminance = state.getLuminance();
-                            builder.addBlock(
-                                x, y, z,
-                                blockId.toString(),
-                                be != null,
-                                outcome.status,
-                                outcome.reason,
-                                outcome.triangles,
-                                colBoxes,
-                                luminance
-                            );
+                                BlockCaptureOutcome outcome = captureSingleBlock(
+                                    client,
+                                    world,
+                                    mutablePos,
+                                    state,
+                                    be,
+                                    blockColors,
+                                    beDispatcher,
+                                    frapiRenderer,
+                                    spriteFinder,
+                                    texExtractor
+                                );
+                                List<double[]> colBoxes = extractCollisionBoxes(world, mutablePos, state);
+                                int luminance = state.getLuminance();
+                                builder.addBlock(
+                                    x, y, z,
+                                    blockId.toString(),
+                                    be != null,
+                                    outcome.status,
+                                    outcome.reason,
+                                    outcome.triangles,
+                                    colBoxes,
+                                    luminance
+                                );
+                            }
                         }
                     }
                 }
@@ -890,7 +957,7 @@ public final class ModBlockSnapshotter {
     ) {
         if (model == null) return;
         long seed = state.getRenderingSeed(pos);
-        for (Direction dir : Direction.values()) {
+        for (Direction dir : DIRECTIONS) {
             random.setSeed(seed);
             List<BakedQuad> quads = model.getQuads(state, dir, random);
             if (quads != null) {
@@ -1150,7 +1217,7 @@ public final class ModBlockSnapshotter {
                     if (model == null) return;
                     BlockState st = (modelState != null) ? modelState : state;
                     Random rng = Random.create(st.getRenderingSeed(pos));
-                    for (Direction dir : Direction.values()) {
+                    for (Direction dir : DIRECTIONS) {
                         emitQuadList(model.getQuads(st, dir, rng), dir, st);
                     }
                     emitQuadList(model.getQuads(st, null, rng), null, st);
@@ -1218,7 +1285,6 @@ public final class ModBlockSnapshotter {
         }
 
         private final class LayerCaptureBuffer implements VertexConsumer {
-            private final RenderLayer layer;
             private final VertexFormat.DrawMode drawMode;
             private final String layerBucket;
             private final Identifier layerTextureId;
@@ -1229,7 +1295,6 @@ public final class ModBlockSnapshotter {
             private int fixedR = 255, fixedG = 255, fixedB = 255;
 
             LayerCaptureBuffer(RenderLayer layer) {
-                this.layer = layer;
                 this.drawMode = (layer != null && layer.getDrawMode() != null)
                     ? layer.getDrawMode()
                     : VertexFormat.DrawMode.QUADS;
@@ -1532,28 +1597,22 @@ public final class ModBlockSnapshotter {
          * in both named dev environments and tiny-remapped intermediary production jars.
          */
         private static NativeImage findSpriteBaseImage(SpriteContents contents) {
-            for (Field f : SpriteContents.class.getDeclaredFields()) {
-                if (f.getType() == NativeImage[].class) {
-                    try {
-                        f.setAccessible(true);
-                        NativeImage[] mips = (NativeImage[]) f.get(contents);
-                        if (mips != null && mips.length > 0 && mips[0] != null) {
-                            return mips[0];
-                        }
-                    } catch (Throwable ignored) {
+            if (SPRITE_MIPS_FIELD != null) {
+                try {
+                    NativeImage[] mips = (NativeImage[]) SPRITE_MIPS_FIELD.get(contents);
+                    if (mips != null && mips.length > 0 && mips[0] != null) {
+                        return mips[0];
                     }
+                } catch (Throwable ignored) {
                 }
             }
-            for (Field f : SpriteContents.class.getDeclaredFields()) {
-                if (f.getType() == NativeImage.class) {
-                    try {
-                        f.setAccessible(true);
-                        NativeImage img = (NativeImage) f.get(contents);
-                        if (img != null) {
-                            return img;
-                        }
-                    } catch (Throwable ignored) {
+            if (SPRITE_IMG_FIELD != null) {
+                try {
+                    NativeImage img = (NativeImage) SPRITE_IMG_FIELD.get(contents);
+                    if (img != null) {
+                        return img;
                     }
+                } catch (Throwable ignored) {
                 }
             }
             return null;
@@ -1729,42 +1788,55 @@ public final class ModBlockSnapshotter {
         return null;
     }
 
-    private static String computeCanonicalMeshHash(List<CapturedTri> tris) {
+    private static final ThreadLocal<MessageDigest> SHA256_TL = ThreadLocal.withInitial(() -> {
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] lenBuf = intBytes(tris.size());
-            md.update(lenBuf);
-            for (CapturedTri t : tris) {
-                for (int i = 0; i < 3; i++) {
-                    md.update(intBytes(quantizedBits(t.pos[i][0])));
-                    md.update(intBytes(quantizedBits(t.pos[i][1])));
-                    md.update(intBytes(quantizedBits(t.pos[i][2])));
-                    md.update(intBytes(quantizedBits(t.uv[i][0])));
-                    md.update(intBytes(quantizedBits(t.uv[i][1])));
-                }
-                md.update(intBytes(quantizedBits(t.normal[0])));
-                md.update(intBytes(quantizedBits(t.normal[1])));
-                md.update(intBytes(quantizedBits(t.normal[2])));
-                updateStr(md, t.textureId);
-                updateStr(md, t.renderLayer);
-                if (t.tintRgb != null) {
-                    md.update((byte) 1);
-                    md.update((byte) t.tintRgb[0]);
-                    md.update((byte) t.tintRgb[1]);
-                    md.update((byte) t.tintRgb[2]);
-                } else {
-                    md.update((byte) 0);
-                }
-            }
-            return toHex(md.digest());
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
+    });
+
+    private static String computeCanonicalMeshHash(List<CapturedTri> tris) {
+        MessageDigest md = SHA256_TL.get();
+        md.reset();
+        byte[] scratch = new byte[4];
+        updateInt(md, scratch, tris.size());
+        for (CapturedTri t : tris) {
+            for (int i = 0; i < 3; i++) {
+                updateInt(md, scratch, quantizedBits(t.pos[i][0]));
+                updateInt(md, scratch, quantizedBits(t.pos[i][1]));
+                updateInt(md, scratch, quantizedBits(t.pos[i][2]));
+                updateInt(md, scratch, quantizedBits(t.uv[i][0]));
+                updateInt(md, scratch, quantizedBits(t.uv[i][1]));
+            }
+            updateInt(md, scratch, quantizedBits(t.normal[0]));
+            updateInt(md, scratch, quantizedBits(t.normal[1]));
+            updateInt(md, scratch, quantizedBits(t.normal[2]));
+            updateStr(md, scratch, t.textureId);
+            updateStr(md, scratch, t.renderLayer);
+            if (t.tintRgb != null) {
+                md.update((byte) 1);
+                md.update((byte) t.tintRgb[0]);
+                md.update((byte) t.tintRgb[1]);
+                md.update((byte) t.tintRgb[2]);
+            } else {
+                md.update((byte) 0);
+            }
+        }
+        return toHex(md.digest());
     }
 
-    private static void updateStr(MessageDigest md, String s) {
+    private static void updateInt(MessageDigest md, byte[] scratch, int v) {
+        scratch[0] = (byte) (v >>> 24);
+        scratch[1] = (byte) (v >>> 16);
+        scratch[2] = (byte) (v >>> 8);
+        scratch[3] = (byte) v;
+        md.update(scratch, 0, 4);
+    }
+
+    private static void updateStr(MessageDigest md, byte[] scratch, String s) {
         byte[] b = s.getBytes(StandardCharsets.UTF_8);
-        md.update(intBytes(b.length));
+        updateInt(md, scratch, b.length);
         md.update(b);
     }
 
@@ -1897,15 +1969,45 @@ public final class ModBlockSnapshotter {
     }
 
     private static String fmtFloat(float v) {
-        if (!Float.isFinite(v)) return "0.0";
-        if (Math.abs(v) < 1e-7f) return "0.0";
-        return String.format(Locale.ROOT, "%.6f", v).replaceAll("0+$", "").replaceAll("\\.$", ".0");
+        return fmtFixed6(v);
     }
 
     private static String fmtDouble(double v) {
-        if (!Double.isFinite(v)) return "0.0";
-        if (Math.abs(v) < 1e-7) return "0.0";
-        return String.format(Locale.ROOT, "%.6f", v).replaceAll("0+$", "").replaceAll("\\.$", ".0");
+        return fmtFixed6(v);
+    }
+
+    private static String fmtFixed6(double v) {
+        if (!Double.isFinite(v) || Math.abs(v) < 1e-7) return "0.0";
+        if (Math.abs(v) < 1e12) {
+            long scaled = Math.round(v * 1_000_000.0);
+            if (scaled == 0) return "0.0";
+            boolean neg = scaled < 0;
+            long abs = neg ? -scaled : scaled;
+            long intPart = abs / 1_000_000L;
+            int frac = (int) (abs % 1_000_000L);
+            StringBuilder sb = new StringBuilder(16);
+            if (neg) sb.append('-');
+            sb.append(intPart);
+            sb.append('.');
+            if (frac == 0) {
+                sb.append('0');
+            } else {
+                int div = 100_000;
+                while (frac > 0 && div > 0) {
+                    sb.append((char) ('0' + (frac / div)));
+                    frac %= div;
+                    div /= 10;
+                }
+            }
+            return sb.toString();
+        }
+        String s = String.format(Locale.ROOT, "%.6f", v);
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '0') end--;
+        if (end > 0 && s.charAt(end - 1) == '.') {
+            return s.substring(0, end) + "0";
+        }
+        return s.substring(0, end);
     }
 
     private static String jsonString(String s) {

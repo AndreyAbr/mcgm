@@ -13,14 +13,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateDIBSection, DeleteObject, GetStockObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HDC, TRANSPARENT, WHITE_BRUSH,
+    CreateDIBSection, DeleteObject, GetStockObject, InvalidateRect, SetBkMode, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DEFAULT_GUI_FONT, DIB_RGB_COLORS, HBITMAP, HDC, TRANSPARENT,
+    WHITE_BRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     ImageList_Add, ImageList_Create, ImageList_Destroy, HIMAGELIST, ILC_COLOR32, LVCFMT_LEFT,
     LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_PARAM, LVIF_TEXT, LVITEMW,
-    LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETNEXTITEM,
+    LVIS_SELECTED, LVM_DELETEALLITEMS, LVM_GETNEXTITEM,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
     LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVSIL_SMALL, LVS_EX_CHECKBOXES,
     LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
@@ -33,6 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const WM_APP_CATALOG_READY: u32 = WM_APP + 61;
 const BM_GETCHECK_F: u32 = 0x00F0;
 const BM_SETCHECK_F: u32 = 0x00F1;
+const LVS_SHAREIMAGELISTS_U32: u32 = 0x0040;
 const LVN_FIRST_U32: u32 = 0u32.wrapping_sub(100);
 const LVN_ITEMCHANGED_U32: u32 = LVN_FIRST_U32.wrapping_sub(1);
 const LVN_KEYDOWN_U32: u32 = LVN_FIRST_U32.wrapping_sub(55);
@@ -112,7 +114,7 @@ struct FilterEditorState {
     config: BlockFilterConfig,
     catalog: Option<Arc<BlockCatalog>>,
     img_list: isize,
-    icon_index_by_id: HashMap<String, i32>,
+    icon_index_by_id: Arc<HashMap<String, i32>>,
     fallback_icon_idx: i32,
     active_tab: i32,
     show_advanced: bool,
@@ -140,7 +142,8 @@ struct PickerState {
     mode: PickerMode,
     catalog: Option<Arc<BlockCatalog>>,
     img_list: isize,
-    icon_index_by_id: HashMap<String, i32>,
+    owns_img_list: bool,
+    icon_index_by_id: Arc<HashMap<String, i32>>,
     fallback_icon_idx: i32,
     mod_namespaces: Vec<String>, // index 0 = "" ("All mods")
     displayed_block_ids: Vec<String>,
@@ -219,7 +222,7 @@ unsafe fn create_dib_16(bgra: &[u8]) -> HBITMAP {
 
 unsafe fn build_imagelist_for_catalog(
     cat: &BlockCatalog,
-) -> (HIMAGELIST, HashMap<String, i32>, i32) {
+) -> (HIMAGELIST, Arc<HashMap<String, i32>>, i32) {
     let himl = ImageList_Create(
         BLOCK_ICON_SIZE as i32,
         BLOCK_ICON_SIZE as i32,
@@ -228,29 +231,30 @@ unsafe fn build_imagelist_for_catalog(
         128,
     );
     let mut map = HashMap::new();
+    if himl == 0 {
+        return (0, Arc::new(map), 0);
+    }
     let fb_bmp = create_dib_16(&fallback_block_icon_bgra());
-    let fb_idx = if himl != 0 && !fb_bmp.is_null() {
+    let fb_idx = if !fb_bmp.is_null() {
         let idx = ImageList_Add(himl, fb_bmp, std::ptr::null_mut());
         DeleteObject(fb_bmp);
         idx.max(0)
     } else {
         0
     };
-    if himl != 0 {
-        for b in &cat.blocks {
-            if let Some(ref bgra) = b.icon_bgra {
-                let bmp = create_dib_16(bgra);
-                if !bmp.is_null() {
-                    let idx = ImageList_Add(himl, bmp, std::ptr::null_mut());
-                    DeleteObject(bmp);
-                    if idx >= 0 {
-                        map.insert(b.id.clone(), idx);
-                    }
+    for b in &cat.blocks {
+        if let Some(ref bgra) = b.icon_bgra {
+            let bmp = create_dib_16(bgra);
+            if !bmp.is_null() {
+                let idx = ImageList_Add(himl, bmp, std::ptr::null_mut());
+                DeleteObject(bmp);
+                if idx >= 0 {
+                    map.insert(b.id.clone(), idx);
                 }
             }
         }
     }
-    (himl, map, fb_idx)
+    (himl, Arc::new(map), fb_idx)
 }
 
 unsafe fn lv_add_column(lv: HWND, col: i32, title: &str, width: i32) {
@@ -393,7 +397,7 @@ pub fn open_block_filters_window(
             config: initial,
             catalog: None,
             img_list: 0,
-            icon_index_by_id: HashMap::new(),
+            icon_index_by_id: Arc::new(HashMap::new()),
             fallback_icon_idx: 0,
             active_tab: 0,
             show_advanced: false,
@@ -444,8 +448,7 @@ pub fn open_block_filters_window(
 
     // Load Minecraft + mod block catalog asynchronously so UI never blocks
     let target_hwnd = hwnd as isize;
-    let vj_hint = crate::load_tool_paths(None).vanilla_jar;
-    load_catalog_async(world_dir, vj_hint, move |cat| {
+    load_catalog_async(world_dir, None, move |cat| {
         if let Some(lock) = FILTER_STATE.get() {
             if let Ok(mut g) = lock.lock() {
                 if let Some(st) = g.as_mut() {
@@ -560,12 +563,12 @@ fn populate_filter_editor(hwnd: HWND, lang: UiLang) {
     mk("BUTTON", if ru { "Удалить" } else { "Remove" }, BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 496, 47, 72, 26, FLT_BTN_EXCL_DEL);
     mk("BUTTON", if ru { "Очистить" } else { "Clear" }, BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 574, 47, 64, 26, FLT_BTN_EXCL_CLEAR);
 
-    let lv_excl = unsafe {
+    unsafe {
         let lv = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             WC_LISTVIEWW,
             std::ptr::null(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS_U32,
             28,
             80,
             610,
@@ -584,9 +587,7 @@ fn populate_filter_editor(hwnd: HWND, lang: UiLang) {
         );
         lv_add_column(lv, 0, if ru { "Блок" } else { "Block" }, 300);
         lv_add_column(lv, 1, "ID", 285);
-        lv
     };
-    let _ = lv_excl;
 
     // --- Tab 2: Replace blocks ---
     mk("BUTTON", if ru { "Добавить…" } else { "Add…" }, BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 28, 47, 100, 26, FLT_BTN_REPL_ADD);
@@ -607,12 +608,12 @@ fn populate_filter_editor(hwnd: HWND, lang: UiLang) {
         20,
         FLT_LBL_REPL_HINT,
     );
-    let lv_repl = unsafe {
+    unsafe {
         let lv = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             WC_LISTVIEWW,
             std::ptr::null(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_SHAREIMAGELISTS_U32,
             28,
             80,
             610,
@@ -631,9 +632,7 @@ fn populate_filter_editor(hwnd: HWND, lang: UiLang) {
         );
         lv_add_column(lv, 0, if ru { "Исходный блок" } else { "Source block" }, 295);
         lv_add_column(lv, 1, if ru { "Заменить на" } else { "Replace with" }, 290);
-        lv
     };
-    let _ = lv_repl;
 
     // --- Tab 3: Mods & collapsible Advanced rules ---
     mk("STATIC", "", 0, 0, 28, 46, 610, 18, FLT_LBL_MOD_MODE);
@@ -651,12 +650,12 @@ fn populate_filter_editor(hwnd: HWND, lang: UiLang) {
     mk("BUTTON", if ru { "Выбрать все" } else { "Select all" }, BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 426, 67, 102, 26, FLT_BTN_MOD_ALL);
     mk("BUTTON", if ru { "Снять все" } else { "Clear all" }, BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 534, 67, 104, 26, FLT_BTN_MOD_NONE);
 
-    let lv_mods = unsafe {
+    unsafe {
         let lv = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             WC_LISTVIEWW,
             std::ptr::null(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS_U32,
             28,
             98,
             610,
@@ -675,9 +674,7 @@ fn populate_filter_editor(hwnd: HWND, lang: UiLang) {
         );
         lv_add_column(lv, 0, if ru { "Мод" } else { "Mod" }, 340);
         lv_add_column(lv, 1, "Namespace", 245);
-        lv
     };
-    let _ = lv_mods;
 
     mk(
         "BUTTON",
@@ -821,6 +818,114 @@ fn pull_advanced_fields_into_config(hwnd: HWND) {
     }
 }
 
+fn refresh_exclusions_list_ui(
+    hwnd: HWND,
+    cfg: &BlockFilterConfig,
+    cat_opt: Option<&crate::block_catalog::BlockCatalog>,
+    lang: UiLang,
+    img_idx_map: &HashMap<String, i32>,
+    fb_idx: i32,
+) -> Vec<String> {
+    let q_excl = read_edit_text(hwnd, FLT_EDIT_EXCL_SEARCH).trim().to_lowercase();
+    let mut shown_excl = Vec::new();
+    unsafe {
+        let lv = GetDlgItem(hwnd, FLT_LV_EXCL);
+        if !lv.is_null() {
+            SendMessageW(lv, WM_SETREDRAW, 0, 0);
+            SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+            for raw_id in &cfg.exclude_ids {
+                let norm = normalize_block_id(raw_id);
+                let name = cat_opt
+                    .map(|c| c.display_name_for(&norm, lang))
+                    .unwrap_or_else(|| crate::block_catalog::humanize_block_id(&norm));
+                if !q_excl.is_empty()
+                    && !norm.to_lowercase().contains(&q_excl)
+                    && !name.to_lowercase().contains(&q_excl)
+                {
+                    continue;
+                }
+                let img = img_idx_map.get(&norm).copied().unwrap_or(fb_idx);
+                let row = shown_excl.len() as i32;
+                lv_insert_row(lv, row, &name, &norm, img);
+                shown_excl.push(raw_id.clone());
+            }
+            SendMessageW(lv, WM_SETREDRAW, 1, 0);
+            InvalidateRect(lv, std::ptr::null(), 1);
+        }
+    }
+    shown_excl
+}
+
+fn refresh_mods_list_ui(
+    hwnd: HWND,
+    cfg: &BlockFilterConfig,
+    cat_opt: Option<&crate::block_catalog::BlockCatalog>,
+) -> Vec<String> {
+    let selected_only = cfg.presets.contains(&FilterPreset::SelectedModsOnly);
+    let q_mod = read_edit_text(hwnd, FLT_EDIT_MOD_SEARCH).trim().to_lowercase();
+    let checked_set: HashSet<String> = if selected_only {
+        cfg.include_namespaces.iter().map(|s| s.to_lowercase()).collect()
+    } else {
+        cfg.exclude_namespaces.iter().map(|s| s.to_lowercase()).collect()
+    };
+
+    let mut shown_mods = Vec::new();
+    if let Some(lock) = FILTER_STATE.get() {
+        if let Ok(mut g) = lock.lock() {
+            if let Some(st) = g.as_mut() {
+                st.suppress_mod_check_events = true;
+            }
+        }
+    }
+    unsafe {
+        let lv = GetDlgItem(hwnd, FLT_LV_MODS);
+        if !lv.is_null() {
+            SendMessageW(lv, WM_SETREDRAW, 0, 0);
+            SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+            if let Some(cat) = cat_opt {
+                for m in &cat.mods {
+                    if m.namespace == "minecraft" {
+                        continue;
+                    }
+                    if !q_mod.is_empty()
+                        && !m.namespace.to_lowercase().contains(&q_mod)
+                        && !m.display_name.to_lowercase().contains(&q_mod)
+                    {
+                        continue;
+                    }
+                    let row = shown_mods.len() as i32;
+                    let title = format!("{} ({})", m.display_name, m.block_count);
+                    lv_insert_row(lv, row, &title, &m.namespace, -1);
+                    lv_set_checked(lv, row, checked_set.contains(&m.namespace.to_lowercase()));
+                    shown_mods.push(m.namespace.clone());
+                }
+            }
+            // Also show any namespaces from saved config that aren't in the current mods folder
+            for ns in &checked_set {
+                if ns != "minecraft" && !shown_mods.iter().any(|x| x.eq_ignore_ascii_case(ns)) {
+                    if !q_mod.is_empty() && !ns.contains(&q_mod) {
+                        continue;
+                    }
+                    let row = shown_mods.len() as i32;
+                    lv_insert_row(lv, row, ns, ns, -1);
+                    lv_set_checked(lv, row, true);
+                    shown_mods.push(ns.clone());
+                }
+            }
+            SendMessageW(lv, WM_SETREDRAW, 1, 0);
+            InvalidateRect(lv, std::ptr::null(), 1);
+        }
+    }
+    if let Some(lock) = FILTER_STATE.get() {
+        if let Ok(mut g) = lock.lock() {
+            if let Some(st) = g.as_mut() {
+                st.suppress_mod_check_events = false;
+            }
+        }
+    }
+    shown_mods
+}
+
 fn refresh_filter_editor_ui(hwnd: HWND) {
     update_tab_visibility(hwnd);
 
@@ -865,36 +970,20 @@ fn refresh_filter_editor_ui(hwnd: HWND) {
     set_ctrl_text(hwnd, FLT_LBL_PRESET_HINT, hint);
 
     // 2. Exclusions ListView
-    let q_excl = read_edit_text(hwnd, FLT_EDIT_EXCL_SEARCH).trim().to_lowercase();
-    let mut shown_excl = Vec::new();
-    unsafe {
-        let lv = GetDlgItem(hwnd, FLT_LV_EXCL);
-        if !lv.is_null() {
-            SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
-            for raw_id in &cfg.exclude_ids {
-                let norm = normalize_block_id(raw_id);
-                let name = cat_opt
-                    .as_ref()
-                    .map(|c| c.display_name_for(&norm, lang))
-                    .unwrap_or_else(|| crate::block_catalog::humanize_block_id(&norm));
-                if !q_excl.is_empty()
-                    && !norm.to_lowercase().contains(&q_excl)
-                    && !name.to_lowercase().contains(&q_excl)
-                {
-                    continue;
-                }
-                let img = img_idx_map.get(&norm).copied().unwrap_or(fb_idx);
-                let row = shown_excl.len() as i32;
-                lv_insert_row(lv, row, &name, &norm, img);
-                shown_excl.push(raw_id.clone());
-            }
-        }
-    }
+    let shown_excl = refresh_exclusions_list_ui(
+        hwnd,
+        &cfg,
+        cat_opt.as_deref(),
+        lang,
+        img_idx_map.as_ref(),
+        fb_idx,
+    );
 
     // 3. Replacements ListView
     unsafe {
         let lv = GetDlgItem(hwnd, FLT_LV_REPL);
         if !lv.is_null() {
+            SendMessageW(lv, WM_SETREDRAW, 0, 0);
             SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
             for (i, rule) in cfg.replacements.iter().enumerate() {
                 let fn_norm = normalize_block_id(&rule.from);
@@ -910,6 +999,8 @@ fn refresh_filter_editor_ui(hwnd: HWND) {
                 let img = img_idx_map.get(&fn_norm).copied().unwrap_or(fb_idx);
                 lv_insert_row(lv, i as i32, &from_lbl, &to_lbl, img);
             }
+            SendMessageW(lv, WM_SETREDRAW, 1, 0);
+            InvalidateRect(lv, std::ptr::null(), 1);
         }
     }
 
@@ -928,61 +1019,10 @@ fn refresh_filter_editor_ui(hwnd: HWND) {
     };
     set_ctrl_text(hwnd, FLT_LBL_MOD_MODE, mod_mode_lbl);
 
-    let q_mod = read_edit_text(hwnd, FLT_EDIT_MOD_SEARCH).trim().to_lowercase();
-    let checked_set: HashSet<String> = if selected_only {
-        cfg.include_namespaces.iter().map(|s| s.to_lowercase()).collect()
-    } else {
-        cfg.exclude_namespaces.iter().map(|s| s.to_lowercase()).collect()
-    };
-
-    let mut shown_mods = Vec::new();
+    let shown_mods = refresh_mods_list_ui(hwnd, &cfg, cat_opt.as_deref());
     if let Some(lock) = FILTER_STATE.get() {
         if let Ok(mut g) = lock.lock() {
             if let Some(st) = g.as_mut() {
-                st.suppress_mod_check_events = true;
-            }
-        }
-    }
-    unsafe {
-        let lv = GetDlgItem(hwnd, FLT_LV_MODS);
-        if !lv.is_null() {
-            SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
-            if let Some(ref cat) = cat_opt {
-                for m in &cat.mods {
-                    if m.namespace == "minecraft" {
-                        continue;
-                    }
-                    if !q_mod.is_empty()
-                        && !m.namespace.to_lowercase().contains(&q_mod)
-                        && !m.display_name.to_lowercase().contains(&q_mod)
-                    {
-                        continue;
-                    }
-                    let row = shown_mods.len() as i32;
-                    let title = format!("{} ({})", m.display_name, m.block_count);
-                    lv_insert_row(lv, row, &title, &m.namespace, -1);
-                    lv_set_checked(lv, row, checked_set.contains(&m.namespace.to_lowercase()));
-                    shown_mods.push(m.namespace.clone());
-                }
-            }
-            // Also show any namespaces from saved config that aren't in the current mods folder
-            for ns in &checked_set {
-                if ns != "minecraft" && !shown_mods.iter().any(|x| x.eq_ignore_ascii_case(ns)) {
-                    if !q_mod.is_empty() && !ns.contains(&q_mod) {
-                        continue;
-                    }
-                    let row = shown_mods.len() as i32;
-                    lv_insert_row(lv, row, ns, ns, -1);
-                    lv_set_checked(lv, row, true);
-                    shown_mods.push(ns.clone());
-                }
-            }
-        }
-    }
-    if let Some(lock) = FILTER_STATE.get() {
-        if let Ok(mut g) = lock.lock() {
-            if let Some(st) = g.as_mut() {
-                st.suppress_mod_check_events = false;
                 st.displayed_excl_ids = shown_excl;
                 st.displayed_mod_ns = shown_mods;
             }
@@ -1187,9 +1227,7 @@ unsafe extern "system" fn filter_wnd_proc(
                     if let Some(st) = g.as_mut() {
                         if let Some(ref cat) = st.catalog {
                             ready_cat = Some(Arc::clone(cat));
-                            if st.img_list != 0 {
-                                ImageList_Destroy(st.img_list as HIMAGELIST);
-                            }
+                            let old_himl = st.img_list;
                             let (himl, map, fb) = build_imagelist_for_catalog(cat);
                             st.img_list = himl;
                             st.icon_index_by_id = map;
@@ -1199,6 +1237,9 @@ unsafe extern "system" fn filter_wnd_proc(
                                 if !lv.is_null() {
                                     SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_SMALL as WPARAM, himl as LPARAM);
                                 }
+                            }
+                            if old_himl != 0 {
+                                ImageList_Destroy(old_himl as HIMAGELIST);
                             }
                         }
                     }
@@ -1363,8 +1404,51 @@ unsafe extern "system" fn filter_wnd_proc(
                 return 0;
             }
 
-            if (id == FLT_EDIT_EXCL_SEARCH || id == FLT_EDIT_MOD_SEARCH) && code == EN_CHANGE {
-                refresh_filter_editor_ui(hwnd);
+            if id == FLT_EDIT_EXCL_SEARCH && code == EN_CHANGE {
+                let st_snapshot = FILTER_STATE.get().and_then(|l| l.lock().ok()).and_then(|g| {
+                    g.as_ref().map(|s| {
+                        (
+                            s.config.clone(),
+                            s.catalog.clone(),
+                            s.lang,
+                            s.icon_index_by_id.clone(),
+                            s.fallback_icon_idx,
+                        )
+                    })
+                });
+                if let Some((cfg, cat, lang, icon_map, fb_idx)) = st_snapshot {
+                    let shown = refresh_exclusions_list_ui(
+                        hwnd,
+                        &cfg,
+                        cat.as_deref(),
+                        lang,
+                        icon_map.as_ref(),
+                        fb_idx,
+                    );
+                    if let Some(lock) = FILTER_STATE.get() {
+                        if let Ok(mut g) = lock.lock() {
+                            if let Some(st) = g.as_mut() {
+                                st.displayed_excl_ids = shown;
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            if id == FLT_EDIT_MOD_SEARCH && code == EN_CHANGE {
+                let st_snapshot = FILTER_STATE.get().and_then(|l| l.lock().ok()).and_then(|g| {
+                    g.as_ref().map(|s| (s.config.clone(), s.catalog.clone()))
+                });
+                if let Some((cfg, cat)) = st_snapshot {
+                    let shown = refresh_mods_list_ui(hwnd, &cfg, cat.as_deref());
+                    if let Some(lock) = FILTER_STATE.get() {
+                        if let Ok(mut g) = lock.lock() {
+                            if let Some(st) = g.as_mut() {
+                                st.displayed_mod_ns = shown;
+                            }
+                        }
+                    }
+                }
                 return 0;
             }
 
@@ -1490,7 +1574,7 @@ unsafe extern "system" fn filter_wnd_proc(
         WM_DESTROY => {
             if let Some(lock) = FILTER_STATE.get() {
                 if let Ok(mut g) = lock.lock() {
-                    if let Some(st) = g.as_mut() {
+                    if let Some(mut st) = g.take() {
                         if st.img_list != 0 {
                             ImageList_Destroy(st.img_list as HIMAGELIST);
                             st.img_list = 0;
@@ -1518,12 +1602,13 @@ fn open_block_picker_window(
     on_pick: impl Fn(Vec<String>) + Send + Sync + 'static,
 ) {
     let lock = PICKER_STATE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = lock.lock() {
-        if let Some(ref st) = *g {
-            if st.hwnd != 0 && unsafe { IsWindow(st.hwnd as HWND) } != 0 {
-                unsafe { DestroyWindow(st.hwnd as HWND) };
-            }
-        }
+    let old_hwnd = lock
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|st| st.hwnd))
+        .unwrap_or(0);
+    if old_hwnd != 0 && unsafe { IsWindow(old_hwnd as HWND) } != 0 {
+        unsafe { DestroyWindow(old_hwnd as HWND) };
     }
 
     let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -1565,7 +1650,8 @@ fn open_block_picker_window(
             mode,
             catalog: catalog.clone(),
             img_list: 0,
-            icon_index_by_id: HashMap::new(),
+            owns_img_list: false,
+            icon_index_by_id: Arc::new(HashMap::new()),
             fallback_icon_idx: 0,
             mod_namespaces: vec![String::new()],
             displayed_block_ids: Vec::new(),
@@ -1669,7 +1755,7 @@ fn populate_picker_controls(hwnd: HWND, mode: PickerMode, lang: UiLang) {
             WS_EX_CLIENTEDGE,
             WC_LISTVIEWW,
             std::ptr::null(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | single_flag,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | single_flag | LVS_SHAREIMAGELISTS_U32,
             12,
             44,
             502,
@@ -1716,8 +1802,26 @@ fn attach_picker_catalog(hwnd: HWND, cat: &BlockCatalog) {
         .and_then(|l| l.lock().ok())
         .and_then(|g| g.as_ref().map(|s| s.lang == UiLang::Ru))
         .unwrap_or(true);
+    let shared = FILTER_STATE
+        .get()
+        .and_then(|l| l.lock().ok())
+        .and_then(|g| {
+            g.as_ref().and_then(|st| {
+                if st.img_list != 0 {
+                    Some((st.img_list, Arc::clone(&st.icon_index_by_id), st.fallback_icon_idx))
+                } else {
+                    None
+                }
+            })
+        });
     unsafe {
-        let (himl, map, fb) = build_imagelist_for_catalog(cat);
+        let (himl, owns_himl, map, fb) = match shared {
+            Some((h, m, f)) => (h as HIMAGELIST, false, m, f),
+            None => {
+                let (h, m, f) = build_imagelist_for_catalog(cat);
+                (h, true, m, f)
+            }
+        };
         let lv = GetDlgItem(hwnd, PCK_LV_BLOCKS);
         if !lv.is_null() {
             SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_SMALL as WPARAM, himl as LPARAM);
@@ -1738,13 +1842,15 @@ fn attach_picker_catalog(hwnd: HWND, cat: &BlockCatalog) {
         if let Some(lock) = PICKER_STATE.get() {
             if let Ok(mut g) = lock.lock() {
                 if let Some(st) = g.as_mut() {
-                    if st.img_list != 0 {
-                        ImageList_Destroy(st.img_list as HIMAGELIST);
-                    }
+                    let old_himl = if st.owns_img_list { st.img_list } else { 0 };
                     st.img_list = himl;
+                    st.owns_img_list = owns_himl;
                     st.icon_index_by_id = map;
                     st.fallback_icon_idx = fb;
                     st.mod_namespaces = mod_ns;
+                    if old_himl != 0 && old_himl != himl {
+                        ImageList_Destroy(old_himl as HIMAGELIST);
+                    }
                 }
             }
         }
@@ -1782,6 +1888,7 @@ fn refresh_picker_list(hwnd: HWND) {
     unsafe {
         let lv = GetDlgItem(hwnd, PCK_LV_BLOCKS);
         if !lv.is_null() {
+            SendMessageW(lv, WM_SETREDRAW, 0, 0);
             SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
             if let Some(ref cat) = cat_opt {
                 let indices = cat.search_indices(
@@ -1820,7 +1927,8 @@ fn refresh_picker_list(hwnd: HWND) {
             } else {
                 total_matches = 0;
             }
-            let _ = SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0);
+            SendMessageW(lv, WM_SETREDRAW, 1, 0);
+            InvalidateRect(lv, std::ptr::null(), 1);
         } else {
             total_matches = 0;
         }
@@ -1945,8 +2053,8 @@ unsafe extern "system" fn picker_wnd_proc(
         WM_DESTROY => {
             if let Some(lock) = PICKER_STATE.get() {
                 if let Ok(mut g) = lock.lock() {
-                    if let Some(st) = g.as_mut() {
-                        if st.img_list != 0 {
+                    if let Some(mut st) = g.take() {
+                        if st.owns_img_list && st.img_list != 0 {
                             ImageList_Destroy(st.img_list as HIMAGELIST);
                             st.img_list = 0;
                         }

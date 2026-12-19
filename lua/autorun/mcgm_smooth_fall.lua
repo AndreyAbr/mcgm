@@ -1,5 +1,5 @@
 -- mcgm_smooth_fall.lua
--- Smooth step-down, block-descent, and landing smoothing on Minecraft maps.
+-- Landing bounce clamp and camera cushion on Minecraft maps.
 -- Prediction-safe: never stalls falling velocity or skips client prediction ticks.
 
 if SERVER then
@@ -14,22 +14,32 @@ local cvar_enabled = CreateConVar(
 )
 
 local cvar_mc_phys = GetConVar("mcgm_physics_enabled")
+local _cachedMapRaw = nil
 local _cachedIsMcMap = nil
 
 local function IsMinecraftMap()
-    if _cachedIsMcMap == true then
-        return true
-    end
-    local map = string.lower(game.GetMap() or "")
-    if map == "" then
+    local raw = game.GetMap() or ""
+    if raw == "" then
         return false
     end
+    if _cachedMapRaw == raw then
+        if _cachedIsMcMap == true then
+            return true
+        end
+        local map = string.lower(raw)
+        if _G.MCGM_PHYSICS and _G.MCGM_PHYSICS.Maps and _G.MCGM_PHYSICS.Maps[map] then
+            _cachedIsMcMap = true
+            return true
+        end
+        if _cachedIsMcMap == false then
+            return false
+        end
+    end
+    local map = string.lower(raw)
+    _cachedMapRaw = raw
     if _G.MCGM_PHYSICS and _G.MCGM_PHYSICS.Maps and _G.MCGM_PHYSICS.Maps[map] then
         _cachedIsMcMap = true
         return true
-    end
-    if _cachedIsMcMap == false then
-        return false
     end
     local hit = map:find("minecraft") ~= nil or map:find("^gm_mc") ~= nil or map:find("^mc_") ~= nil or map:find("^mcgm_") ~= nil
     _cachedIsMcMap = hit
@@ -39,7 +49,6 @@ end
 local function ResetFallState(ply)
     ply.mcgm_sf_last_time = nil
     ply.mcgm_sf_was_grounded = nil
-    ply.mcgm_sf_last_z = nil
     ply.mcgm_sf_last_vz = nil
 end
 
@@ -78,26 +87,22 @@ hook.Add("FinishMove", "MCGM_SmoothBlockDescent", function(ply, mv)
 
     local cmdTime = CurTime()
     local onGround = ply:OnGround()
-    local pos = mv:GetOrigin()
     local vel = mv:GetVelocity()
 
     -- Handle client prediction rollback cleanly without skipping FinishMove
     local prevTime = ply.mcgm_sf_last_time
     if prevTime ~= nil and cmdTime < prevTime then
         ply.mcgm_sf_was_grounded = onGround
-        ply.mcgm_sf_last_z = pos.z
         ply.mcgm_sf_last_vz = vel.z
         ply.mcgm_sf_last_time = cmdTime
         return
     end
 
     local wasGrounded = ply.mcgm_sf_was_grounded
-    local prevZ = ply.mcgm_sf_last_z
     local prevVZ = ply.mcgm_sf_last_vz or 0
 
-    if wasGrounded == nil or prevZ == nil then
+    if wasGrounded == nil then
         ply.mcgm_sf_was_grounded = onGround
-        ply.mcgm_sf_last_z = pos.z
         ply.mcgm_sf_last_vz = vel.z
         ply.mcgm_sf_last_time = cmdTime
         return
@@ -124,13 +129,22 @@ hook.Add("FinishMove", "MCGM_SmoothBlockDescent", function(ply, mv)
 
     if cmdTime ~= prevTime then
         ply.mcgm_sf_was_grounded = onGround
-        ply.mcgm_sf_last_z = pos.z
         ply.mcgm_sf_last_vz = vel.z
         ply.mcgm_sf_last_time = cmdTime
     end
 end)
 
 if CLIENT then
+    local _sfCamOrigin = Vector()
+    local _sfCamTbl = {
+        origin = _sfCamOrigin,
+        angles = nil,
+        fov = nil,
+        znear = nil,
+        zfar = nil,
+        drawviewer = false,
+    }
+
     hook.Add("CalcView", "MCGM_SmoothBlockCamera", function(ply, origin, angles, fov, znear, zfar)
         if not IsSmoothFallAllowed() then return end
         if not IsValid(ply) or ply ~= LocalPlayer() or not ply:Alive() then return end
@@ -152,13 +166,11 @@ if CLIENT then
         end
         ply.mcgm_sf_cam_z = offset
 
-        return {
-            origin = Vector(origin.x, origin.y, origin.z + offset),
-            angles = angles,
-            fov = fov,
-            znear = znear,
-            zfar = zfar,
-            drawviewer = false
-        }
+        _sfCamOrigin:SetUnpacked(origin.x, origin.y, origin.z + offset)
+        _sfCamTbl.angles = angles
+        _sfCamTbl.fov = fov
+        _sfCamTbl.znear = znear
+        _sfCamTbl.zfar = zfar
+        return _sfCamTbl
     end)
 end
