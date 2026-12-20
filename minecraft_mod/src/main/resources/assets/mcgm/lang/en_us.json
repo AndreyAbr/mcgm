@@ -1,0 +1,21 @@
+{
+  "key.categories.mcgm": "MCGM",
+  "key.mcgm.pos1": "Set point 1",
+  "key.mcgm.pos2": "Set point 2",
+  "key.mcgm.export": "Open MCGM",
+  "screen.mcgm.title": "Map export",
+  "screen.mcgm.subtitle": "Choose an area and export settings",
+  "screen.mcgm.min_coords": "First corner (X, Y, Z)",
+  "screen.mcgm.max_coords": "Second corner (X, Y, Z)",
+  "screen.mcgm.take_pos": "My position",
+  "screen.mcgm.radius_32": "Radius 32 around me",
+  "screen.mcgm.map_name": "Map name:",
+  "screen.mcgm.category": "Category:",
+  "screen.mcgm.lighting": "Minecraft ambient lighting",
+  "screen.mcgm.import_gmod": "Direct import to Garry's Mod",
+  "screen.mcgm.export_vmf": "Export Hammer VMF source",
+  "screen.mcgm.export_button": "Export to Garry's Mod",
+  "screen.mcgm.open_gui": "Open in MCGM",
+  "screen.mcgm.mcgm_path": "Path to mcgm.exe:",
+  "screen.mcgm.close": "Close"
+}
