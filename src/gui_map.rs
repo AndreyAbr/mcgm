@@ -10,6 +10,7 @@ use crate::project::{
     PROJECT_EXTENSION,
 };
 use crate::spawn::{SpawnConfig, SpawnMode};
+use crate::terrain::TerrainMode;
 use crate::world_map::{
     MapViewport, SelectionHandle, WorldMapEngine, DEFAULT_MAX_CACHED_TILES, REGION_BLOCKS,
 };
@@ -85,8 +86,15 @@ const ST_EDIT_VERT_CHUNK: i32 = 4255;
 const ST_CHK_FULL_HEIGHT: i32 = 4256;
 const ST_CHK_SEAL_CUT: i32 = 4257;
 const ST_CHK_MULTI_MAP: i32 = 4258;
+const ST_COMBO_TERRAIN_MODE: i32 = 4259;
 const ST_BTN_APPLY: i32 = 4250;
 const ST_BTN_CLOSE: i32 = 4251;
+
+const TERRAIN_MODES: [(TerrainMode, &str, &str); 3] = [
+    (TerrainMode::Auto, "Авто", "Auto"),
+    (TerrainMode::Brushes, "Браши BSP", "BSP brushes"),
+    (TerrainMode::Models, "Только модели", "Models only"),
+];
 
 #[derive(Debug, Clone)]
 pub struct V27ExtraSettings {
@@ -110,6 +118,7 @@ pub struct V27ExtraSettings {
     pub current_project_path: Option<PathBuf>,
     pub project_dirty: bool,
     pub optimization_profile: String,
+    pub terrain_mode: TerrainMode,
     pub water_mode: String,
     pub vertical_chunk_size: usize,
     pub seal_cut_boundaries: bool,
@@ -142,6 +151,7 @@ impl Default for V27ExtraSettings {
             current_project_path: None,
             project_dirty: false,
             optimization_profile: "auto".to_string(),
+            terrain_mode: Default::default(),
             water_mode: "auto".to_string(),
             vertical_chunk_size: 0,
             seal_cut_boundaries: false,
@@ -1672,6 +1682,18 @@ fn populate_studio_controls(hwnd: HWND, s: &V27ExtraSettings, lang: UiLang, dpi:
         EnableWindow(cb_fol, i32::from(s.optimize_distant_foliage));
     }
 
+    mk("STATIC", if ru { "Экспорт &рельефа:" } else { "&Terrain export:" }, 0, 346, 210, 128, 20, 0);
+    let cb_terrain = mk("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 478, 206, 134, 120, ST_COMBO_TERRAIN_MODE);
+    for (index, (mode, russian, english)) in TERRAIN_MODES.into_iter().enumerate() {
+        let label = to_wide(if ru { russian } else { english });
+        unsafe {
+            SendMessageW(cb_terrain, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+            if mode == s.terrain_mode {
+                SendMessageW(cb_terrain, CB_SETCURSEL, index, 0);
+            }
+        }
+    }
+
     let (cur_ram, peak_ram) = crate::query_process_memory_mb();
     let opt_hdr = if ru {
         format!("Сборка и память (RAM: {:.0} MiB, пик {:.0} MiB)", cur_ram, peak_ram)
@@ -1885,6 +1907,10 @@ unsafe extern "system" fn studio_wnd_proc(
                             }.to_string();
                             let fq_sel = SendMessageW(GetDlgItem(hwnd, ST_COMBO_FOLIAGE_QUAL), CB_GETCURSEL, 0, 0);
                             s.foliage_quality = if fq_sel == 1 { "fast" } else { "fancy" }.to_string();
+                            let terrain_sel = SendMessageW(GetDlgItem(hwnd, ST_COMBO_TERRAIN_MODE), CB_GETCURSEL, 0, 0);
+                            if let Some(&(mode, _, _)) = TERRAIN_MODES.get(terrain_sel as usize) {
+                                s.terrain_mode = mode;
+                            }
                             s.full_height = SendMessageW(GetDlgItem(hwnd, ST_CHK_FULL_HEIGHT), BM_GETCHECK_M, 0, 0) != 0;
                             s.seal_cut_boundaries = SendMessageW(GetDlgItem(hwnd, ST_CHK_SEAL_CUT), BM_GETCHECK_M, 0, 0) != 0;
                             s.multi_map = SendMessageW(GetDlgItem(hwnd, ST_CHK_MULTI_MAP), BM_GETCHECK_M, 0, 0) != 0;

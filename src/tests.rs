@@ -3760,6 +3760,20 @@ mod suite {
     }
 
     #[test]
+    fn terrain_uses_portal_flow_independently_of_auto_fast_lighting() {
+        use crate::compiler::{CompilePasses, should_use_fast_vvis_for_tool};
+        let passes = CompilePasses::new(false, true, true);
+        assert!(passes.fast_vrad);
+        for pp in [false, true] {
+            assert!(!should_use_fast_vvis_for_tool(passes.fast_vvis, Some((64, 256)), pp));
+            assert!(should_use_fast_vvis_for_tool(passes.fast_vvis, Some((5000, 20000)), pp));
+        }
+        assert!(CompilePasses::new(true, false, true).fast_vvis);
+        assert!(CompilePasses::new(false, true, false).fast_vvis);
+        assert!(!CompilePasses::new(false, false, true).fast_vrad);
+    }
+
+    #[test]
     fn test_vvis_prt_auto_fast_guard() {
         use crate::compiler::{
             parse_prt_portal_counts, should_use_fast_vvis, VVIS_AUTO_FAST_MAX_CLUSTERS,
@@ -4413,6 +4427,7 @@ mod suite {
             buttons: Vec::new(),
             spawn_points_mc: Vec::new(),
             skip_mesh_bits: Vec::new(),
+            reachable_bits: Vec::new(),
         };
         let models = [ResolvedBlockModel::Empty, model];
         let (_, requests) = crate::mesher::extract_features_and_requests(
@@ -5519,6 +5534,7 @@ mod suite {
             buttons: Vec::new(),
             spawn_points_mc: Vec::new(),
             skip_mesh_bits: Vec::new(),
+            reachable_bits: Vec::new(),
         };
         let chunks = stream_world_chunks_with_animated(
             &grid,
@@ -6673,6 +6689,81 @@ mod suite {
         assert!(cfg_none.auto_start);
         assert!(cfg_none.coords.is_none());
         assert!(cfg_none.startup_error.is_none());
+    }
+
+    #[test]
+    fn project_cli_keeps_saved_settings_except_for_explicit_overrides() {
+        use crate::project::McgmProject;
+        use clap::{CommandFactory, FromArgMatches};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.mcgmproj");
+        let project = McgmProject {
+            world_path: dir.path().to_string_lossy().into_owned(),
+            dimension: "nether".into(),
+            import_to_gmod: false,
+            lighting_style: "night".into(),
+            hq_light: true,
+            brightness: 1.4,
+            scale: 24.0,
+            chunk_size: 64,
+            terrain_mode: crate::terrain::TerrainMode::Models,
+            spawn: crate::spawn::SpawnConfig {
+                mode: crate::spawn::SpawnMode::MapPick,
+                custom_mc: Some([1.5, 65.0, 3.5]),
+                pitch: 10.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        project.save_to_file(&path).unwrap();
+        let resolve = |flags: &[&str]| {
+            let args = ["mcgm", "--project", path.to_str().unwrap()];
+            let matches = CliArgs::command()
+                .try_get_matches_from(args.into_iter().chain(flags.iter().copied()))
+                .unwrap();
+            let cli = CliArgs::from_arg_matches(&matches).unwrap();
+            crate::cli_pipeline_options(&cli, &matches).unwrap()
+        };
+        assert_eq!(McgmProject::from_pipeline_options(&resolve(&[])), project);
+        let opts = resolve(&[
+            "--strict", "--full-height", "--world", "another-world", "--dimension", "overworld",
+            "--output-dir", "result", "--lighting-style", "bright", "--preset", "preview",
+            "--terrain-mode", "brushes",
+            "--no-resource-packs", "--no-mc-physics", "--brightness", "1", "--spawn-yaw", "180",
+        ]);
+        assert!(!opts.import_to_gmod && !opts.mc_physics);
+        assert!(opts.strict && opts.full_height);
+        assert_eq!(opts.terrain_mode, crate::terrain::TerrainMode::Brushes);
+        assert!(opts.fast_vrad && !opts.hq_light && opts.reuse_cache);
+        assert_eq!(opts.world_dir, std::path::Path::new("another-world"));
+        assert_eq!(opts.output_dir, std::path::Path::new("result"));
+        assert_eq!(opts.dimension, "overworld");
+        assert_eq!(opts.lighting_style, "bright");
+        assert_eq!(opts.brightness, 1.0);
+        assert_eq!(opts.resource_packs, Some(Vec::new()));
+        assert_eq!(opts.spawn.yaw, 180.0);
+        assert_eq!(opts.spawn.custom_mc, project.spawn.custom_mc);
+        assert_eq!(opts.spawn.pitch, project.spawn.pitch);
+        assert_eq!((opts.chunk_size, opts.scale), (64, 24.0));
+        assert!(resolve(&["--import-to-gmod"]).import_to_gmod);
+        assert!(!resolve(&["--import-to-gmod", "--no-import-to-gmod"]).import_to_gmod);
+    }
+
+    #[test]
+    fn standalone_cli_keeps_derived_names_and_adaptive_chunk_size() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let matches = CliArgs::command().try_get_matches_from([
+            "mcgm", "--world", "my_world", "--scale", "42", "--coords", "-1", "0", "0", "5", "6", "7",
+        ]).unwrap();
+        let args = CliArgs::from_arg_matches(&matches).unwrap();
+        let opts = crate::cli_pipeline_options(&args, &matches).unwrap();
+        assert!(opts.import_to_gmod && opts.mc_physics);
+        assert_eq!(opts.name, "my_world");
+        assert_eq!(opts.map_name, "gm_my_world");
+        assert_eq!((opts.chunk_size, opts.scale), (0, 42.0));
+        assert_eq!(opts.coords.min_x, -1);
     }
 
     #[test]
@@ -8296,6 +8387,7 @@ mod suite {
             "custom_mc",
             2048,
             "batch_map",
+            &[],
         )
         .unwrap();
         assert_eq!(rcols.len(), 2, "4 chunks in same 4x4 cell must batch Wood & Metal into 2 models");

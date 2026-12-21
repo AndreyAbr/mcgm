@@ -23,6 +23,8 @@ mod skybox;
 mod smd_writer;
 mod snapshot;
 mod spawn;
+mod terrain;
+mod terrain_materials;
 mod vmf_builder;
 mod world_map;
 
@@ -114,6 +116,7 @@ pub struct PipelineOptions {
     pub block_filter: filter::BlockFilterConfig,
     pub spawn: spawn::SpawnConfig,
     pub optimization_profile: String,
+    pub terrain_mode: crate::terrain::TerrainMode,
     pub water_mode: String,
     pub vertical_chunk_size: usize,
     pub seal_cut_boundaries: bool,
@@ -173,6 +176,7 @@ impl Default for PipelineOptions {
             block_filter: filter::BlockFilterConfig::default(),
             spawn: spawn::SpawnConfig::default(),
             optimization_profile: "auto".to_string(),
+            terrain_mode: Default::default(),
             water_mode: "auto".to_string(),
             vertical_chunk_size: 0,
             seal_cut_boundaries: false,
@@ -181,6 +185,30 @@ impl Default for PipelineOptions {
             multi_map: false,
             tile_size: 0,
         }
+    }
+}
+
+impl PipelineOptions {
+    fn effective_coords(&self) -> WorldCoords {
+        let mut coords = self.coords.normalized();
+        if self.full_height {
+            coords.min_y = -64;
+            coords.max_y = 319;
+        }
+        coords
+    }
+
+    fn saved_lighting(
+        &self,
+        coords: WorldCoords,
+        scale: f64,
+        filters: &filter::FilterApplyStats,
+    ) -> Result<Option<anvil::AnvilLightVolume>, String> {
+        // Saved light describes the original emitters and occluders, before filtering.
+        if filters.removed_voxels > 0 || filters.replaced_voxels > 0 {
+            return Ok(None);
+        }
+        anvil::read_world_light_volume(&self.world_dir, &self.dimension, coords, scale).map(Some)
     }
 }
 
@@ -846,12 +874,7 @@ pub fn run_export_pipeline(
     } else {
         tools.scale_factor
     };
-    let mut effective_coords = opts.coords.normalized();
-    if opts.full_height {
-        effective_coords.min_y = -64;
-        effective_coords.max_y = 319;
-    }
-    let norm_coords = effective_coords;
+    let norm_coords = opts.effective_coords();
     let (eff_water_mode, eff_vert_chunk, eff_foliage_quality, eff_seal_cut) =
         resolve_optimization_profile(&opts, norm_coords);
     let eff_chunk_size = resolve_adaptive_chunk_size(
@@ -922,8 +945,8 @@ pub fn run_export_pipeline(
     );
     let mut assets = assets?;
     let (mut grid, issues) = grid_res?;
+    let fstats = filter::apply_block_filters(&mut grid, &opts.block_filter);
     if !opts.block_filter.is_empty() {
-        let fstats = filter::apply_block_filters(&mut grid, &opts.block_filter);
         emit!(
             5,
             &format!(
@@ -1006,13 +1029,8 @@ pub fn run_export_pipeline(
     };
     let origin_mc = compute_world_origin_mc(&grid);
     let parkour_markers = extract_parkour_markers(&grid, origin_mc, eff_scale);
-    let anvil_lights = match crate::anvil::read_world_light_volume(
-        &opts.world_dir,
-        &opts.dimension,
-        grid.coords,
-        eff_scale,
-    ) {
-        Ok(vol) => {
+    let anvil_lights = match opts.saved_lighting(grid.coords, eff_scale, &fstats) {
+        Ok(Some(vol)) => {
             emit!(
                 12,
                 &format!(
@@ -1027,6 +1045,10 @@ pub fn run_export_pipeline(
             );
             Some(vol)
         }
+        Ok(None) => {
+            emit!(12, "[Lighting] Filters changed blocks. Recomputing light from voxels.");
+            None
+        }
         Err(e) => {
             emit!(
                 12,
@@ -1035,6 +1057,8 @@ pub fn run_export_pipeline(
             None
         }
     };
+    let (_, world_spawn_mc) = crate::anvil::read_level_player_and_world_spawn(&opts.world_dir);
+    let configured_spawn_mc = spawn::resolve_configured_spawn_mc(&grid, &opts.spawn, world_spawn_mc);
     let (mut features, mut tex_requests) = extract_features_and_requests_with_lights(
         &grid,
         &resolved_models,
@@ -1047,6 +1071,7 @@ pub fn run_export_pipeline(
             "minecraft:the_nether" | "minecraft:the_end"
         ),
         anvil_lights.as_ref(),
+        configured_spawn_mc,
     );
     drop(anvil_lights);
     emit!(15, &features.light_report.format_summary_line());
@@ -1278,8 +1303,22 @@ pub fn run_export_pipeline(
             eff_chunk_size, eff_chunk_size
         )
     );
+    let t_terrain = Instant::now();
+    let mut terrain = terrain::TerrainPlan::default();
+    if opts.terrain_mode.enabled(&opts.optimization_profile, grid.coords) {
+        let palette = terrain_materials::palette_faces(
+            &grid, &resolved_models, &anim_lookup, &anim_entries, &asset_category, &atlas,
+            &features, Some(&biome_colormaps),
+        );
+        if opts.remove_sealed_cavities {
+            features.reachable_bits = mesher::compute_reachable_voxels(&grid, &palette.opaque, &features);
+        }
+        terrain = terrain::plan(&grid, &palette, &features, mod_snapshot.as_ref(), origin_mc, eff_scale);
+        timings.push(("World geometry".to_string(), t_terrain.elapsed().as_secs_f64()));
+        check_cancel()?;
+    }
     let t3 = Instant::now();
-    let mut col_res = crate::collision::build_world_collision_with_options(
+    let build_collision = |mask: &[u64]| crate::collision::build_world_collision_with_terrain(
         &grid,
         Some(&resolved_models),
         mod_snapshot.as_ref(),
@@ -1288,7 +1327,27 @@ pub fn run_export_pipeline(
         eff_chunk_size,
         eff_water_mode,
         eff_seal_cut,
+        mask,
     );
+    let mut col_res = build_collision(&terrain.bits);
+    if !terrain.brushes.is_empty() {
+        // If scripted entities or forced collision consume the brush budget,
+        // restore both original representations together before generating SMDs.
+        let budget = vmf_builder::terrain_brush_budget(&col_res, &features, opts.force_vmf_brushes);
+        if terrain.brushes.len() > budget {
+            emit!(16, "[Terrain] VMF brush budget reserved for gameplay and collision. Keeping model geometry.");
+            terrain = terrain::TerrainPlan::default();
+            drop(col_res);
+            col_res = build_collision(&[]);
+        }
+    }
+    let terrain_count = terrain.brushes.len();
+    let terrain_sides = terrain.brushes.iter().flat_map(|b| b.faces.iter().flatten()).count();
+    terrain.apply_mesh_mask(&mut features);
+    emit!(17, &format!(
+        "[Terrain] {} voxels, {} exposed block faces -> {} world brushes, {} textured sides",
+        terrain.blocks, terrain.exposed_faces, terrain_count, terrain_sides
+    ));
     let dt_col = t3.elapsed().as_secs_f64();
     timings.push(("Greedy Collision".to_string(), dt_col));
     emit!(
@@ -1347,6 +1406,12 @@ pub fn run_export_pipeline(
         vertical_chunk_size: eff_vert_chunk,
         seal_cut_boundaries: eff_seal_cut,
     };
+    let collision_slice = |b: &crate::collision::CollisionBox| {
+        let mid_z = (b.box_coords[2] + b.box_coords[5]) * 0.5;
+        let mc_y = mid_z / eff_scale + origin_mc[1];
+        let gy = (mc_y - grid.coords.min_y as f64).floor().max(0.0) as usize;
+        (gy / eff_vcs).min(ncy - 1) as i32
+    };
     let streamed = crate::mesher::stream_world_chunks_with_options_and_water(
         &grid,
         &resolved_models,
@@ -1361,7 +1426,9 @@ pub fn run_export_pipeline(
         Some(&biome_colormaps),
         mesh_opts,
         &col_res.native_water_voxels_bits,
-        |cm| {
+        |mut cm| {
+            let chunk_key = (cm.cx, cm.cy, cm.cz);
+            cm.origin_source = terrain::open_origin(cm.origin_source, &terrain.brushes);
             let tri_count = cm.solid_tris.len() + cm.foliage_tris.len() + cm.translucent_tris.len();
             let c_bmin = cm.bounds_min;
             let c_bmax = cm.bounds_max;
@@ -1375,13 +1442,7 @@ pub fn run_export_pipeline(
             let c_boxes: &[crate::collision::CollisionBox] = if ncy > 1 && !col_boxes_all.is_empty() {
                 filtered_boxes = col_boxes_all
                     .iter()
-                    .filter(|b| {
-                        let mid_z = (b.box_coords[2] + b.box_coords[5]) * 0.5;
-                        let mc_y = (mid_z / eff_scale) + origin_mc[1];
-                        let gy_est = (mc_y - grid.coords.min_y as f64).floor().max(0.0) as usize;
-                        let slice_cy = (gy_est / eff_vcs).min(ncy - 1) as i32;
-                        slice_cy == cm.cy
-                    })
+                    .filter(|b| collision_slice(b) == cm.cy)
                     .cloned()
                     .collect();
                 &filtered_boxes
@@ -1418,7 +1479,7 @@ pub fn run_export_pipeline(
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
             }
-            Ok((art, deferred_sec, c_bmin, c_bmax, c_stats))
+            Ok((art, deferred_sec, c_bmin, c_bmax, c_stats, chunk_key))
         },
     )?;
 
@@ -1430,7 +1491,17 @@ pub fn run_export_pipeline(
         optimized_grass_overlays,
         ..Default::default()
     };
-    for (art, deferred_sec, c_bmin, c_bmax, c_stats) in streamed {
+    for brush in &terrain.brushes {
+        for i in 0..3 {
+            bmin[i] = bmin[i].min(brush.bounds[i]);
+            bmax[i] = bmax[i].max(brush.bounds[i + 3]);
+        }
+    }
+    let mut emitted = std::collections::HashSet::new();
+    for (art, deferred_sec, c_bmin, c_bmax, c_stats, chunk_key) in streamed {
+        if terrain_count > 0 {
+            emitted.insert(chunk_key);
+        }
         total_mesh_stats.merge(&c_stats);
         for i in 0..3 {
             bmin[i] = bmin[i].min(c_bmin[i]);
@@ -1446,12 +1517,31 @@ pub fn run_export_pipeline(
         }
         all_deferred_sec.extend(deferred_sec);
     }
+    // A slice can lose its final visual triangle but retain collision-only
+    // geometry (for example a cut seal). The mesh callback skips empty slices.
+    if terrain_count > 0 && !opts.force_vmf_brushes {
+        for (&(cx, cz), boxes) in &col_res.per_chunk {
+            if ncy == 1 && emitted.contains(&(cx, 0, cz)) {
+                continue;
+            }
+            let mut leftover = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for b in boxes {
+                if !emitted.contains(&(cx, collision_slice(b), cz)) {
+                    leftover.entry(b.surface_prop).or_default().push(b.clone());
+                }
+            }
+            for (surface, boxes) in leftover {
+                all_deferred_sec.push(((cx.div_euclid(4), cz.div_euclid(4)), surface, boxes));
+            }
+        }
+    }
     let regional_col_arts = emit_regional_collision_artifacts(
         all_deferred_sec,
         &smd_dir,
         &asset_category,
         col_batch_limit,
         &opts.name,
+        &terrain.brushes,
     )?;
     let regional_col_count = regional_col_arts.len();
     chunk_artifacts.extend(regional_col_arts);
@@ -1475,8 +1565,6 @@ pub fn run_export_pipeline(
     }
 
     // Free heavy voxel/atlas/per-chunk structures immediately before StudioMDL compilation
-    let (_, world_spawn_mc) = crate::anvil::read_level_player_and_world_spawn(&opts.world_dir);
-    let configured_spawn_mc = spawn::resolve_configured_spawn_mc(&grid, &opts.spawn, world_spawn_mc);
     let sky_roof_grid = compute_sky_roof_grid(&grid, origin_mc, eff_scale);
     let (span_x, span_z) = (grid.coords.size_x(), grid.coords.size_z());
     let mod_snapshot_report = mod_snapshot.as_ref().map(|s| s.report.clone());
@@ -1491,6 +1579,7 @@ pub fn run_export_pipeline(
     col_res.per_chunk.shrink_to_fit();
     col_res.native_water_voxels_bits.clear();
     col_res.native_water_voxels_bits.shrink_to_fit();
+    features.reachable_bits = Vec::new();
     features.skip_mesh_bits.clear();
     features.skip_mesh_bits.shrink_to_fit();
 
@@ -1620,6 +1709,9 @@ pub fn run_export_pipeline(
             opts.import_to_gmod,
             opts.reuse_cache,
         )?;
+        terrain_materials::write_materials(
+            &terrain.brushes, &addon_dir, opts.import_to_gmod.then_some(tools.game_dir.as_path()),
+        )?;
         for s in [s1, s2, s3, s4] {
             total.process_spawns += s.process_spawns;
             total.cache_hits += s.cache_hits;
@@ -1739,12 +1831,7 @@ pub fn run_export_pipeline(
         bmax = [512.0, 512.0, 512.0];
     }
 
-    let mut spawn_pts_mc = Vec::with_capacity(features.spawn_points_mc.len() + 1);
-    if let Some(sp_mc) = configured_spawn_mc {
-        spawn_pts_mc.push(sp_mc);
-    }
-    spawn_pts_mc.extend(features.spawn_points_mc.iter().copied());
-    let spawn_pts_src: Vec<[f64; 3]> = spawn_pts_mc
+    let spawn_pts_src: Vec<[f64; 3]> = features.spawn_points_mc
         .iter()
         .map(|sp| {
             let s = mc_point_to_source(*sp, origin_mc, eff_scale);
@@ -1753,8 +1840,9 @@ pub fn run_export_pipeline(
         .collect();
 
     let auto_fast_vrad = !opts.hq_light && (span_x > 250 || span_z > 250);
-    let effective_fast_vrad = opts.fast_vrad || auto_fast_vrad;
-    let cloud_z = (bmax[2] + 32.0 * eff_scale).clamp(bmax[2] + 640.0, 14_500.0);
+    let passes = compiler::CompilePasses::new(opts.fast_vrad, auto_fast_vrad, terrain_count > 0);
+    let effective_fast_vrad = passes.fast_vrad;
+    let cloud_z = (bmax[2] + 32.0 * eff_scale).max(bmax[2] + 640.0).min(14_500.0);
     let fog_cfg = compute_fog_and_clip_distances(
         bmin,
         bmax,
@@ -1775,6 +1863,7 @@ pub fn run_export_pipeline(
         cloud_z: Some(cloud_z),
         sky_name: Some(sky_name.clone()),
         emit_core_occluders: false,
+        terrain: terrain.brushes,
     };
 
     let vmf_path = work_dir.join(format!("{}.vmf", opts.map_name));
@@ -1803,6 +1892,7 @@ pub fn run_export_pipeline(
         opts.spawn.yaw,
         &atmo_opts,
     )?;
+    drop(atmo_opts);
     let chunk_count = chunk_artifacts.len();
     let door_count = features.doors.len();
     let mut protected_cache_paths: std::collections::HashSet<PathBuf> =
@@ -1899,8 +1989,8 @@ pub fn run_export_pipeline(
         emit!(
             78,
             &format!(
-                "Large region ({}x{} blocks > 250): auto-enabling -fast VRAD/VVIS (requested fast_vrad=false, hq_light={}).",
-                span_x, span_z, opts.hq_light
+                "Large region ({}x{} blocks): auto-enabling -fast VRAD. VVIS: {}.",
+                span_x, span_z, if passes.fast_vvis { "-fast" } else { "full unless portal budget exceeded" }
             )
         );
     }
@@ -1938,7 +2028,7 @@ pub fn run_export_pipeline(
         &opts.map_name,
         &addon_dir,
         opts.import_to_gmod,
-        effective_fast_vrad,
+        passes,
         opts.hq_light,
         &opts.lighting_style,
         eff_ao_strength,
@@ -2033,6 +2123,14 @@ pub fn run_export_pipeline(
                 "ao_strength": eff_ao_strength,
                 "vrad_binary": tools.vrad.file_name().and_then(|s| s.to_str()).unwrap_or("unknown"),
                 "import_to_gmod": opts.import_to_gmod,
+            },
+            "geometry": {
+                "terrain_mode": opts.terrain_mode,
+                "world_brushes": terrain_count,
+                "textured_sides": terrain_sides,
+                "replaced_voxels": terrain.blocks,
+                "exposed_block_faces": terrain.exposed_faces,
+                "model_triangles": total_tris_written.load(Ordering::Relaxed),
             },
             "light_selection": light_report,
             "bsp_validation": bsp_validation,
@@ -2314,7 +2412,7 @@ pub fn build_gui_launch_config(args: &CliArgs, matches: &clap::ArgMatches) -> Gu
     } else {
         None
     };
-    let hq_opt = if is_cli_explicit(matches, "hq_light") || args.preset.as_deref() == Some("hq") {
+    let hq_opt = if is_cli_explicit(matches, "hq_light") || args.preset.is_some() {
         Some(args.effective_hq_light())
     } else {
         None
@@ -2571,45 +2669,48 @@ fn main() {
         return;
     }
 
-    let coords = if args.project.is_some() && args.coords.is_empty() {
-        WorldCoords {
-            min_x: 0,
-            min_y: 0,
-            min_z: 0,
-            max_x: 0,
-            max_y: 0,
-            max_z: 0,
+    let opts = cli_pipeline_options(&args, &matches).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2);
+    });
+
+    run_cli_export(&args, opts);
+}
+
+fn cli_pipeline_options(args: &CliArgs, matches: &clap::ArgMatches) -> Result<PipelineOptions, String> {
+    let mut opts = if let Some(path) = &args.project {
+        let (proj, warnings) = project::McgmProject::load_from_file(path)?;
+        for warning in warnings {
+            eprintln!("[Project] Warning: {warning}");
         }
+        proj.to_pipeline_options(path.parent())
     } else {
-        match args.parsed_coords() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Error parsing --coords: {}", e);
-                std::process::exit(2);
-            }
-        }
+        // A zero chunk size enables adaptive sizing for standalone CLI exports.
+        PipelineOptions { chunk_size: 0, ..Default::default() }
     };
+    if args.project.is_none() || !args.coords.is_empty() {
+        opts.coords = args.parsed_coords().map_err(|e| format!("parsing --coords: {e}"))?;
+    }
 
     let config_cand = resolve_config_path(args.config.as_deref());
-    let tools = load_tool_paths(config_cand.as_deref());
+    let tools = std::cell::LazyCell::new(|| load_tool_paths(config_cand.as_deref()));
 
-    let world_dir = if let Some(ref inst_query) = args.instance {
+    opts.world_dir = if let Some(ref inst_query) = args.instance {
         let all = instances::discover_all_instances(config_cand.as_deref(), &[]);
         let Some(inst) = instances::find_instance_by_query(&all, inst_query) else {
             let avail: Vec<String> = all
                 .iter()
                 .map(|i| format!("{} ({})", i.name, i.launcher.short_label()))
                 .collect();
-            eprintln!(
-                "Error: instance '{}' not found. Available instances: {}",
+            return Err(format!(
+                "instance '{}' not found. Available instances: {}",
                 inst_query,
                 if avail.is_empty() {
                     "<none>".to_string()
                 } else {
                     avail.join(", ")
                 }
-            );
-            std::process::exit(2);
+            ));
         };
         if let Some(resolved) = instances::resolve_world_in_instance(inst, args.world.as_deref()) {
             eprintln!(
@@ -2619,30 +2720,116 @@ fn main() {
             );
             resolved
         } else {
-            eprintln!(
-                "Error: no matching world found in instance '{}' (saves: {}).",
+            return Err(format!(
+                "no matching world found in instance '{}' (saves: {}).",
                 inst.name,
                 inst.saves_dir.display()
-            );
-            std::process::exit(2);
+            ));
         }
     } else if let Some(w) = args.world.clone() {
         w
     } else if args.project.is_some() {
-        PathBuf::new()
+        opts.world_dir
     } else if let Some(auto_w) = auto_select_world(&tools) {
         eprintln!("[Pipeline] Auto-selected Minecraft world: {}", auto_w.display());
         auto_w
     } else {
-        eprintln!("Error: --world is required in CLI mode (and no default world was found).");
-        std::process::exit(2);
+        return Err("--world is required in CLI mode (and no default world was found).".into());
     };
 
-    let eff_mc_physics = !args.no_mc_physics;
+    let explicit = |id| is_cli_explicit(matches, id);
+    if args.project.is_none() || args.name.is_some() {
+        opts.name = args.effective_name_for_world(Some(&opts.world_dir));
+    }
+    if args.project.is_none() || args.map.is_some() {
+        opts.map_name = args.effective_map_for_world(Some(&opts.world_dir));
+    }
+    if explicit("category") {
+        opts.category = args.effective_category();
+    }
+    if args.project.is_none() && args.scale.is_none() {
+        opts.scale = tools.scale_factor;
+    }
+    opts.scale = args.effective_scale(opts.scale);
+    opts.config_path = args.config.clone();
+    opts.debug_log = args.debug_log.clone();
+    opts.strict = args.strict;
+    opts.max_workers = args.max_workers.unwrap_or(opts.max_workers);
+    opts.max_convex = args.max_convex.unwrap_or(opts.max_convex);
+    if let Some(snapshot) = &args.mod_snapshot {
+        opts.mod_snapshot = Some(snapshot.clone());
+    }
+    if let Some(packs) = args.pack_selection() {
+        opts.resource_packs = Some(packs);
+    }
+    if args.no_import_to_gmod || explicit("import_to_gmod") {
+        opts.import_to_gmod = args.effective_import_to_gmod();
+    }
+    if args.mc_physics || args.no_mc_physics {
+        opts.mc_physics = !args.no_mc_physics;
+    }
+    if args.vmf_brushes || explicit("collision_mode") {
+        opts.force_vmf_brushes = args.effective_vmf_brushes();
+    }
+    if args.hq_light || args.preset.is_some() {
+        opts.hq_light = args.effective_hq_light();
+    }
+    if args.fast_vrad || args.preset.is_some() {
+        opts.fast_vrad = args.effective_fast_vrad();
+    }
+    opts.reuse_cache |= args.effective_reuse_cache();
+    opts.export_vmf |= args.export_vmf;
+    opts.cloud_smooth_fade &= !args.no_cloud_smooth_fade;
+    opts.cull_hidden_faces &= !args.no_cull_hidden_faces;
+    opts.optimize_grass_snow &= !args.no_optimize_grass_snow;
+    opts.optimize_distant_foliage &= !args.no_optimize_distant_foliage;
+    opts.remove_sealed_cavities |= args.remove_sealed_cavities;
+    opts.seal_cut_boundaries |= args.seal_cut_boundaries;
+    opts.full_height |= args.full_height;
+    opts.multi_map |= args.multi_map;
 
-    let eff_name = args.effective_name_for_world(Some(&world_dir));
-    let eff_map = args.effective_map_for_world(Some(&world_dir));
-    let eff_cat = args.effective_category();
+    // Clap fills in defaults even when the flag was omitted. Keep saved values in that case.
+    macro_rules! copy_explicit {
+        ($($field:ident),+ $(,)?) => {
+            $(if explicit(stringify!($field)) {
+                opts.$field.clone_from(&args.$field);
+            })+
+        };
+    }
+    copy_explicit!(
+        dimension, output_dir, lighting_style, chunk_size, fog_mode, ao_strength, brightness,
+        saturation, water_mode, vertical_chunk_size, foliage_quality, tile_size,
+    );
+    if explicit("clouds") {
+        opts.cloud_mode = args.clouds.clone();
+    }
+    if explicit("view_distance") {
+        opts.view_distance_blocks = args.view_distance;
+    }
+    if explicit("foliage_distance") {
+        opts.foliage_distance_blocks = args.foliage_distance;
+    }
+    if explicit("terrain_mode") {
+        opts.terrain_mode = args.terrain_mode;
+    }
+    if explicit("profile") {
+        opts.optimization_profile = args.profile.clone();
+    }
+    if explicit("spawn_mode") {
+        opts.spawn.mode = match args.spawn_mode.as_str() {
+            "world" => spawn::SpawnMode::WorldSpawn,
+            "center" => spawn::SpawnMode::RegionCenter,
+            "auto" => spawn::SpawnMode::AutoSafe,
+            "custom" => spawn::SpawnMode::Custom,
+            _ => spawn::SpawnMode::PlayerLast,
+        };
+    }
+    if let [x, y, z] = args.spawn_pos.as_slice() {
+        opts.spawn.custom_mc = Some([*x, *y, *z]);
+    }
+    if explicit("spawn_yaw") {
+        opts.spawn.yaw = args.spawn_yaw;
+    }
 
     let mut cli_filter = filter::BlockFilterConfig {
         exclude_ids: args.exclude_blocks.clone(),
@@ -2668,127 +2855,15 @@ fn main() {
         }
     }
     for raw_rep in &args.replace_blocks {
-        match filter::parse_replacement_rule(raw_rep) {
-            Ok(rule) => cli_filter.replacements.push(rule),
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                std::process::exit(2);
-            }
-        }
+        cli_filter.replacements.push(filter::parse_replacement_rule(raw_rep)?);
     }
-    let cli_spawn = spawn::SpawnConfig {
-        mode: match args.spawn_mode.as_str() {
-            "world" => spawn::SpawnMode::WorldSpawn,
-            "center" => spawn::SpawnMode::RegionCenter,
-            "auto" => spawn::SpawnMode::AutoSafe,
-            "custom" => spawn::SpawnMode::Custom,
-            _ => spawn::SpawnMode::PlayerLast,
-        },
-        custom_mc: if args.spawn_pos.len() == 3 {
-            Some([args.spawn_pos[0], args.spawn_pos[1], args.spawn_pos[2]])
-        } else {
-            None
-        },
-        yaw: args.spawn_yaw,
-        pitch: 0.0,
-    };
+    if !cli_filter.is_empty() {
+        opts.block_filter = cli_filter;
+    }
+    Ok(opts)
+}
 
-    let opts = if let Some(ref proj_path) = args.project {
-        match project::McgmProject::load_from_file(proj_path) {
-            Ok((proj, pwarns)) => {
-                for w in pwarns {
-                    eprintln!("[Project] Warning: {}", w);
-                }
-                let mut o = proj.to_pipeline_options(proj_path.parent());
-                if !cli_filter.is_empty() {
-                    o.block_filter = cli_filter;
-                }
-                if args.world.is_some() {
-                    o.world_dir = world_dir;
-                }
-                if !args.coords.is_empty() {
-                    o.coords = coords;
-                }
-                if args.map.is_some() {
-                    o.map_name = eff_map;
-                }
-                if args.debug_log.is_some() {
-                    o.debug_log = args.debug_log.clone();
-                }
-                if args.config.is_some() {
-                    o.config_path = args.config.clone();
-                }
-                if args.no_import_to_gmod {
-                    o.import_to_gmod = false;
-                } else if args.import_to_gmod {
-                    o.import_to_gmod = true;
-                }
-                o
-            }
-            Err(e) => {
-                eprintln!("Error loading project: {}", e);
-                std::process::exit(2);
-            }
-        }
-    } else {
-        let explicit_chunk_size = if matches.value_source("chunk_size")
-            == Some(clap::parser::ValueSource::CommandLine)
-        {
-            args.chunk_size
-        } else {
-            0
-        };
-        PipelineOptions {
-            world_dir,
-            coords,
-            dimension: args.dimension.clone(),
-            name: eff_name,
-            category: eff_cat,
-            map_name: eff_map,
-            output_dir: args.output_dir.clone(),
-            config_path: args.config.clone(),
-            import_to_gmod: args.effective_import_to_gmod(),
-            export_vmf: args.export_vmf,
-            lighting_style: args.lighting_style.clone(),
-            hq_light: args.effective_hq_light(),
-            resource_packs: args.pack_selection(),
-            strict: args.strict,
-            fast_vrad: args.effective_fast_vrad(),
-            mc_physics: eff_mc_physics,
-            force_vmf_brushes: args.effective_vmf_brushes(),
-            scale: args.effective_scale(tools.scale_factor),
-            chunk_size: explicit_chunk_size,
-            max_workers: args.max_workers.unwrap_or(0),
-            max_convex: args.max_convex.unwrap_or(0),
-            reuse_cache: args.effective_reuse_cache(),
-            cancel_flag: None,
-            debug_log: args.debug_log.clone(),
-            mod_snapshot: args.mod_snapshot.clone(),
-            cloud_mode: args.clouds.clone(),
-            fog_mode: args.fog_mode.clone(),
-            view_distance_blocks: args.view_distance,
-            cloud_smooth_fade: !args.no_cloud_smooth_fade,
-            cull_hidden_faces: !args.no_cull_hidden_faces,
-            optimize_grass_snow: !args.no_optimize_grass_snow,
-            optimize_distant_foliage: !args.no_optimize_distant_foliage,
-            foliage_distance_blocks: args.foliage_distance,
-            remove_sealed_cavities: args.remove_sealed_cavities,
-            ao_strength: args.ao_strength,
-            brightness: args.brightness,
-            saturation: args.saturation,
-            block_filter: cli_filter,
-            spawn: cli_spawn,
-            optimization_profile: args.profile.clone(),
-            water_mode: args.water_mode.clone(),
-            vertical_chunk_size: args.vertical_chunk_size,
-            seal_cut_boundaries: args.seal_cut_boundaries,
-            foliage_quality: args.foliage_quality.clone(),
-            full_height: args.full_height,
-            multi_map: args.multi_map,
-            tile_size: args.tile_size,
-        }
-    };
-
+fn run_cli_export(args: &CliArgs, opts: PipelineOptions) {
     if args.analyze {
         let code = match anvil::analysis::analyze(&opts) {
             Ok(report) => {
@@ -2811,12 +2886,7 @@ fn main() {
         std::process::exit(code);
     }
     if opts.multi_map {
-        let mut base_coords = opts.coords.normalized();
-        if opts.full_height {
-            base_coords.min_y = -64;
-            base_coords.max_y = 319;
-        }
-        let tiles = compute_multi_map_tiles(base_coords, opts.scale, opts.tile_size);
+        let tiles = compute_multi_map_tiles(opts.effective_coords(), opts.scale, opts.tile_size);
         println!(
             "[Multi-Map] Exporting {} linked map tiles (scale {:.2}, tile_size={})",
             tiles.len(),

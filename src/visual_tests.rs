@@ -356,3 +356,161 @@ fn dense_stone_with_cavity() {
         assert_eq!(cavity.count(), 12);
     }
 }
+
+#[test]
+fn large_terrain_reduces_model_triangles_and_preserves_doorway_and_torch() {
+    use crate::{atlas, collision, mesher, terrain, terrain_materials};
+
+    const SIDE: usize = 256;
+    const SCALE: f64 = 39.37;
+    const CHUNK: usize = 32;
+    let mut grid = world("stone", SIDE as i32, vec![0; SIDE * SIDE * 10]);
+    grid.coords = WorldCoords {
+        min_x: -128,
+        max_x: 127,
+        min_y: 0,
+        max_y: 9,
+        min_z: -128,
+        max_z: 127,
+    };
+    grid.blocks[..SIDE * SIDE].fill(1);
+    // The opening straddles the boundary between two model chunks.
+    for y in 1..=8 {
+        for x in -128..128 {
+            if y > 3 || !(-1..=0).contains(&x) {
+                let i = grid.index(x, y, 0).unwrap();
+                grid.blocks[i] = 1;
+            }
+        }
+    }
+    grid.palette
+        .push(BlockState::new("torch".into(), Default::default()));
+    let torch = grid.index(0, 1, -2).unwrap();
+    grid.blocks[torch] = 2;
+    let models = [
+        ResolvedBlockModel::Empty,
+        ResolvedBlockModel::Elements(vec![element("minecraft:block/stone", [0.; 3], [16.; 3])]),
+        ResolvedBlockModel::Elements(vec![element(
+            "minecraft:block/torch",
+            [7., 0., 7.],
+            [9., 10., 9.],
+        )]),
+    ];
+    let origin = mesher::compute_world_origin_mc(&grid);
+    let (mut features, requests) = extract_features_and_requests(&grid, &models, origin, SCALE);
+    assert_eq!(features.lights.len(), 1);
+    let lights = serde_json::to_value(&features.lights).unwrap();
+
+    let mut assets = crate::assets::AssetIndex::empty();
+    for (name, color) in [
+        ("stone", [120, 120, 120, 255]),
+        ("torch", [255, 170, 80, 255]),
+    ] {
+        let mut png = std::io::Cursor::new(Vec::new());
+        RgbaImage::from_pixel(16, 16, Rgba(color))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        assets.insert_entry(
+            &format!("assets/minecraft/textures/block/{name}.png"),
+            png.into_inner(),
+        );
+    }
+    let atlas = atlas::build_texture_atlas(&requests, &assets, 8);
+    let temp = tempfile::tempdir().unwrap();
+    let png = temp.path().join("atlas.png");
+    atlas::save_png_fast(&atlas.image, &png).unwrap();
+    let (mut lookup, mut entries) = atlas::collect_animated_materials(&requests, &assets);
+    atlas::add_terrain_tiles(&grid, &models, &atlas, &png, &mut lookup, &mut entries).unwrap();
+    let signs = SignAtlas {
+        image: RgbaImage::new(1, 1),
+        rects: HashMap::new(),
+    };
+    let measure = |features: &mesher::ExtractedFeatures| {
+        let counts = mesher::stream_world_chunks_with_animated(
+            &grid,
+            &models,
+            &atlas,
+            &signs,
+            features,
+            origin,
+            SCALE,
+            CHUNK,
+            &lookup,
+            |c| Ok(c.solid_tris.len() + c.translucent_tris.len() + c.foliage_tris.len()),
+        )
+        .unwrap();
+        (counts.len(), counts.into_iter().sum::<usize>())
+    };
+    let collision = |bits: &[u64]| {
+        collision::build_world_collision_with_terrain(
+            &grid,
+            Some(&models),
+            None,
+            origin,
+            SCALE,
+            CHUNK,
+            collision::WaterMode::Auto,
+            false,
+            bits,
+        )
+    };
+    let (chunks_before, tris_before) = measure(&features);
+    let before = collision(&[]);
+    let faces = terrain_materials::palette_faces(
+        &grid, &models, &lookup, &entries, "mc/test", &atlas, &features, None,
+    );
+    assert!(terrain::TerrainMode::Auto.enabled("auto", grid.coords));
+    let mut plan = terrain::plan(&grid, &faces, &features, None, origin, SCALE);
+    let after = collision(&plan.bits);
+    plan.apply_mesh_mask(&mut features);
+    let (chunks_after, tris_after) = measure(&features);
+    let textured_sides = plan
+        .brushes
+        .iter()
+        .flat_map(|b| b.faces.iter().flatten())
+        .count();
+    eprintln!(
+        "256x256 stone floor, wall and torch: model triangles {tris_before} -> {tris_after}, \
+         chunks {chunks_before} -> {chunks_after}, prop collision boxes {} -> {}, \
+         {} voxels in {} world brushes ({textured_sides} textured sides), {} lights",
+        before.all_solid_boxes.len(),
+        after.all_solid_boxes.len(),
+        plan.blocks,
+        plan.brushes.len(),
+        features.lights.len(),
+    );
+    assert!(plan.blocks > SIDE * SIDE);
+    assert!(textured_sides > 0 && textured_sides < SIDE);
+    assert!(tris_before > SIDE * SIDE && tris_after > 0 && tris_after < tris_before / 10);
+    assert!(chunks_after < chunks_before);
+    assert_eq!(serde_json::to_value(&features.lights).unwrap(), lights);
+    assert_eq!(features.skip_mesh_bits[torch / 64] & (1 << (torch % 64)), 0);
+
+    // Every solid voxel across the wall must have exactly one collider. The
+    // 2x3 doorway must have none, including at the chunk boundary.
+    for y in 0..=9 {
+        for x in -128..128 {
+            let p =
+                mesher::mc_point_to_source([x as f64 + 0.5, y as f64 + 0.5, 0.5], origin, SCALE);
+            let covers =
+                |b: &[f64; 6]| (0..3).all(|i| b[i] < p[i] as f64 && (p[i] as f64) < b[i + 3]);
+            let expected = usize::from(!grid.get_block(x, y, 0).is_air);
+            let original = before
+                .all_solid_boxes
+                .iter()
+                .filter(|b| covers(&b.box_coords))
+                .count();
+            let props = after
+                .all_solid_boxes
+                .iter()
+                .filter(|b| covers(&b.box_coords))
+                .count();
+            let world = plan.brushes.iter().filter(|b| covers(&b.bounds)).count();
+            assert_eq!(
+                (original, props + world),
+                (expected, expected),
+                "at ({x}, {y}, 0)"
+            );
+        }
+    }
+}

@@ -280,6 +280,10 @@ pub struct CliArgs {
     #[arg(long, value_parser = ["auto", "quality", "balanced", "large-world", "advanced"], default_value = "auto")]
     pub profile: String,
 
+    /// Export large opaque runs as textured worldspawn brushes or keep all model surfaces
+    #[arg(long, value_enum, default_value = "auto")]
+    pub terrain_mode: crate::terrain::TerrainMode,
+
     /// Water export mode: auto, hybrid, runtime, native
     #[arg(long, value_parser = ["auto", "hybrid", "runtime", "native"], default_value = "auto")]
     pub water_mode: String,

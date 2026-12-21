@@ -243,6 +243,9 @@ pub fn resolve_configured_spawn_mc(
     world_spawn_mc: Option<[f64; 3]>,
 ) -> Option<[f64; 3]> {
     let c = grid.coords.normalized();
+    if c.size_x() < 3 || c.size_z() < 3 || c.size_y() < 4 {
+        return None;
+    }
     let center = [
         (c.min_x + c.max_x) as f64 * 0.5 + 0.5,
         (c.min_y + c.max_y) as f64 * 0.5,
@@ -260,17 +263,14 @@ pub fn resolve_configured_spawn_mc(
     let ty = target[1].floor() as i32;
     let tz = target[2].floor() as i32;
 
-    // 1. Direct check at target column
-    if check_spawn_safety_mc(grid, tx, ty, tz).is_safe() {
-        return Some([tx as f64 + 0.5, ty as f64 + 0.05, tz as f64 + 0.5]);
-    }
-    if let Some(sy) = find_safe_y_in_column(grid, tx, tz, ty) {
-        return Some([tx as f64 + 0.5, sy as f64 + 0.05, tz as f64 + 0.5]);
+    // Include the nearest interior column even when the target is outside the selection.
+    let cx = tx.clamp(c.min_x + 1, c.max_x - 1);
+    let cz = tz.clamp(c.min_z + 1, c.max_z - 1);
+    if let Some(sy) = find_safe_y_in_column(grid, cx, cz, ty) {
+        return Some([cx as f64 + 0.5, sy as f64 + 0.05, cz as f64 + 0.5]);
     }
 
-    // 2. Radial search around clamped target (up to 24 blocks)
-    let cx = tx.clamp(c.min_x + 1, (c.max_x - 1).max(c.min_x + 1));
-    let cz = tz.clamp(c.min_z + 1, (c.max_z - 1).max(c.min_z + 1));
+    // Radial search around clamped target (up to 24 blocks)
     for r in 1..=24i32 {
         for dx in -r..=r {
             for dz in [-r, r] {
@@ -289,4 +289,29 @@ pub fn resolve_configured_spawn_mc(
     }
 
     None
+}
+
+#[test]
+fn outside_target_uses_only_safe_interior_column() {
+    let mut blocks = vec![0; 3 * 4 * 3];
+    blocks[..9].fill(1);
+    let grid = VoxelGrid {
+        coords: crate::anvil::WorldCoords {
+            min_x: 0, min_y: 0, min_z: 0, max_x: 2, max_y: 3, max_z: 2,
+        },
+        palette: vec![
+            BlockState::new("minecraft:air".into(), Default::default()),
+            BlockState::new("minecraft:stone".into(), Default::default()),
+        ],
+        air_id: 0,
+        blocks,
+        biome_palette: vec!["minecraft:plains".into()],
+        biomes: vec![0; 36],
+        signs: Default::default(),
+        player_spawn_mc: Some([-8.5, 65.0, 100.5]),
+    };
+    assert_eq!(
+        resolve_configured_spawn_mc(&grid, &SpawnConfig::default(), None),
+        Some([1.5, 1.05, 1.5])
+    );
 }

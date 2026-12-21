@@ -124,6 +124,8 @@ pub struct McgmProject {
     pub spawn: SpawnConfig,
     #[serde(default = "default_profile")]
     pub optimization_profile: String,
+    #[serde(default)]
+    pub terrain_mode: crate::terrain::TerrainMode,
     #[serde(default = "default_water_mode")]
     pub water_mode: String,
     #[serde(default)]
@@ -247,6 +249,7 @@ impl McgmProject {
             block_filter: opts.block_filter.clone(),
             spawn: opts.spawn.clone(),
             optimization_profile: opts.optimization_profile.clone(),
+            terrain_mode: opts.terrain_mode,
             water_mode: opts.water_mode.clone(),
             vertical_chunk_size: opts.vertical_chunk_size,
             seal_cut_boundaries: opts.seal_cut_boundaries,
@@ -325,6 +328,7 @@ impl McgmProject {
             block_filter: self.block_filter.clone(),
             spawn: self.spawn.clone(),
             optimization_profile: self.optimization_profile.clone(),
+            terrain_mode: self.terrain_mode,
             water_mode: self.water_mode.clone(),
             vertical_chunk_size: self.vertical_chunk_size,
             seal_cut_boundaries: self.seal_cut_boundaries,
