@@ -7,7 +7,7 @@ use crate::atlas::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone)]
 pub struct MeshTri {
@@ -1018,6 +1018,7 @@ pub fn extract_features_and_requests_with_colormaps(
         snapshot,
         has_sky,
         None,
+        None,
     )
 }
 
@@ -1031,6 +1032,7 @@ pub fn extract_features_and_requests_with_lights(
     snapshot: Option<&crate::snapshot::LoadedModSnapshot>,
     has_sky: bool,
     anvil_lights: Option<&crate::anvil::AnvilLightVolume>,
+    configured_spawn_mc: Option<[f64; 3]>,
 ) -> (ExtractedFeatures, HashSet<TexRequestKey>) {
     let mut feat = ExtractedFeatures::default();
     let mut requests = HashSet::new();
@@ -1541,6 +1543,10 @@ pub fn extract_features_and_requests_with_lights(
         feat.spawn_points_mc.push(sp);
     }
     discover_safe_spawn_points(grid, &mut feat.spawn_points_mc);
+    // Keep the entire fallback list. Cavity culling and VMF generation must use the same spawns.
+    if let Some(sp) = configured_spawn_mc {
+        feat.spawn_points_mc.insert(0, sp);
+    }
 
     (feat, requests)
 }
@@ -3322,7 +3328,7 @@ fn compute_reachable_voxels(
     if total == 0 {
         return visited;
     }
-    let mut queue: Vec<usize> = Vec::with_capacity(sx * sz * 2);
+    let mut queue = VecDeque::with_capacity(sx * sz * 2);
     macro_rules! try_seed {
         ($idx:expr) => {{
             let idx = $idx;
@@ -3332,7 +3338,7 @@ fn compute_reachable_voxels(
                 let bit = 1u64 << (idx & 63);
                 if (visited[word] & bit) == 0 {
                     visited[word] |= bit;
-                    queue.push(idx);
+                    queue.push_back(idx);
                 }
             }
         }};
@@ -3370,10 +3376,7 @@ fn compute_reachable_voxels(
     }
 
     let stride_y = sx * sz;
-    let mut head = 0usize;
-    while head < queue.len() {
-        let idx = queue[head];
-        head += 1;
+    while let Some(idx) = queue.pop_front() {
         let gx = idx % sx;
         let rem = idx / sx;
         let gz = rem % sz;
@@ -4899,6 +4902,47 @@ fn emit_sign_geometry(
         ];
         push_quad(p_right, edge_uvs, solid_tris, bmin, bmax);
     }
+}
+
+#[test]
+fn configured_spawn_keeps_its_room_reachable_without_losing_fallbacks() {
+    let mut grid = VoxelGrid {
+        coords: crate::anvil::WorldCoords {
+            min_x: 0, min_y: 0, min_z: 0, max_x: 8, max_y: 6, max_z: 8,
+        },
+        palette: vec![
+            BlockState::new("minecraft:air".into(), Default::default()),
+            BlockState::new("minecraft:stone".into(), Default::default()),
+        ],
+        air_id: 0,
+        blocks: vec![1; 9 * 7 * 9],
+        biome_palette: vec!["minecraft:plains".into()],
+        biomes: vec![0; 9 * 7 * 9],
+        signs: HashMap::new(),
+        player_spawn_mc: None,
+    };
+    // Two sealed rooms below a flat roof with space for all eight automatic spawns.
+    grid.blocks[9 * 5 * 9..].fill(0);
+    for x in [1, 7] {
+        for y in 1..=3 {
+            let idx = grid.index(x, y, 1).unwrap();
+            grid.blocks[idx] = 0;
+        }
+    }
+    let spawn = [1.5, 1.05, 1.5];
+    let models = [ResolvedBlockModel::Empty, ResolvedBlockModel::Empty];
+    let (features, _) = extract_features_and_requests_with_lights(
+        &grid, &models, [0.0; 3], 39.37, None, None, true, None, Some(spawn),
+    );
+    assert_eq!(features.spawn_points_mc[0], spawn);
+    assert_eq!(features.spawn_points_mc.len(), 9);
+    let bits = compute_reachable_voxels(&grid, &[false, true], &features);
+    let reachable = |x| {
+        let idx = grid.index(x, 3, 1).unwrap();
+        bits[idx >> 6] & (1u64 << (idx & 63)) != 0
+    };
+    assert!(reachable(1));
+    assert!(!reachable(7));
 }
 
 #[cfg(test)]

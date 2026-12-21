@@ -1035,6 +1035,8 @@ pub fn run_export_pipeline(
             None
         }
     };
+    let (_, world_spawn_mc) = crate::anvil::read_level_player_and_world_spawn(&opts.world_dir);
+    let configured_spawn_mc = spawn::resolve_configured_spawn_mc(&grid, &opts.spawn, world_spawn_mc);
     let (mut features, mut tex_requests) = extract_features_and_requests_with_lights(
         &grid,
         &resolved_models,
@@ -1047,6 +1049,7 @@ pub fn run_export_pipeline(
             "minecraft:the_nether" | "minecraft:the_end"
         ),
         anvil_lights.as_ref(),
+        configured_spawn_mc,
     );
     drop(anvil_lights);
     emit!(15, &features.light_report.format_summary_line());
@@ -1475,8 +1478,6 @@ pub fn run_export_pipeline(
     }
 
     // Free heavy voxel/atlas/per-chunk structures immediately before StudioMDL compilation
-    let (_, world_spawn_mc) = crate::anvil::read_level_player_and_world_spawn(&opts.world_dir);
-    let configured_spawn_mc = spawn::resolve_configured_spawn_mc(&grid, &opts.spawn, world_spawn_mc);
     let sky_roof_grid = compute_sky_roof_grid(&grid, origin_mc, eff_scale);
     let (span_x, span_z) = (grid.coords.size_x(), grid.coords.size_z());
     let mod_snapshot_report = mod_snapshot.as_ref().map(|s| s.report.clone());
@@ -1739,12 +1740,7 @@ pub fn run_export_pipeline(
         bmax = [512.0, 512.0, 512.0];
     }
 
-    let mut spawn_pts_mc = Vec::with_capacity(features.spawn_points_mc.len() + 1);
-    if let Some(sp_mc) = configured_spawn_mc {
-        spawn_pts_mc.push(sp_mc);
-    }
-    spawn_pts_mc.extend(features.spawn_points_mc.iter().copied());
-    let spawn_pts_src: Vec<[f64; 3]> = spawn_pts_mc
+    let spawn_pts_src: Vec<[f64; 3]> = features.spawn_points_mc
         .iter()
         .map(|sp| {
             let s = mc_point_to_source(*sp, origin_mc, eff_scale);
