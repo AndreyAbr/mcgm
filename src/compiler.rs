@@ -2966,6 +2966,10 @@ where
 {
     let t_start = std::time::Instant::now();
     let mut stats = StudioMdlCompileStats::default();
+    // A selection made entirely of structural brushes has no model work.
+    if chunks.is_empty() {
+        return Ok((0, stats));
+    }
     if !tools.studiomdl.is_file() {
         return Err(format!(
             "studiomdl.exe not found: {}",
@@ -4486,8 +4490,25 @@ fn parse_vmf_max_horizontal_span(vmf_path: &Path) -> f64 {
     }
 }
 
-pub fn should_use_fast_vvis(fast_vrad: bool, prt_counts: Option<(usize, usize)>) -> bool {
-    fast_vrad
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompilePasses {
+    pub fast_vrad: bool,
+    pub fast_vvis: bool,
+}
+
+impl CompilePasses {
+    pub fn new(requested_fast: bool, auto_fast_lighting: bool, has_terrain: bool) -> Self {
+        // Terrain supplies real portal boundaries. Let VVIS evaluate them even
+        // when a large region activated the automatic lighting shortcut.
+        Self {
+            fast_vrad: requested_fast || auto_fast_lighting,
+            fast_vvis: requested_fast || (auto_fast_lighting && !has_terrain),
+        }
+    }
+}
+
+pub fn should_use_fast_vvis(fast_vvis: bool, prt_counts: Option<(usize, usize)>) -> bool {
+    fast_vvis
         || matches!(
             prt_counts,
             Some((clusters, portals))
@@ -4497,14 +4518,14 @@ pub fn should_use_fast_vvis(fast_vrad: bool, prt_counts: Option<(usize, usize)>)
 }
 
 pub fn should_use_fast_vvis_for_tool(
-    fast_vrad: bool,
+    fast_vvis: bool,
     prt_counts: Option<(usize, usize)>,
     is_vvis_pp: bool,
 ) -> bool {
     if !is_vvis_pp {
-        return should_use_fast_vvis(fast_vrad, prt_counts);
+        return should_use_fast_vvis(fast_vvis, prt_counts);
     }
-    fast_vrad
+    fast_vvis
         || matches!(
             prt_counts,
             Some((clusters, portals))
@@ -4550,7 +4571,7 @@ pub fn compile_bsp_map_cancellable<F: FnMut(&str)>(
         map_name,
         addon_dir,
         import_to_gmod,
-        fast_vrad,
+        CompilePasses::new(fast_vrad, false, false),
         hq_light,
         lighting_style,
         ao_strength,
@@ -4568,7 +4589,7 @@ pub fn compile_bsp_map_cancellable_with_diag<F: FnMut(&str)>(
     map_name: &str,
     addon_dir: &Path,
     import_to_gmod: bool,
-    fast_vrad: bool,
+    passes: CompilePasses,
     hq_light: bool,
     lighting_style: &str,
     ao_strength: f32,
@@ -4583,6 +4604,7 @@ pub fn compile_bsp_map_cancellable_with_diag<F: FnMut(&str)>(
     ),
     String,
 > {
+    let CompilePasses { fast_vrad, fast_vvis } = passes;
     if !tools.vbsp.is_file() {
         return Err(format!("vbsp.exe not found: {}", tools.vbsp.display()));
     }
@@ -4680,18 +4702,22 @@ pub fn compile_bsp_map_cancellable_with_diag<F: FnMut(&str)>(
 
     // 2. VVIS (respects the pipeline's fast flag, and auto-enables -fast when VBSP's .prt
     // exceeds complexity thresholds where full PortalFlow would stall for hours)
+    let mut vvis_mode = None;
+    let mut prt_portals = None;
     if tools.vvis.is_file() {
         let vvis_tag = if is_vvis_pp { "VVIS++" } else { "VVIS" };
         let prt_counts = read_prt_portal_counts(&vmf_path.with_extension("prt"));
-        let use_fast_vvis = should_use_fast_vvis_for_tool(fast_vrad, prt_counts, is_vvis_pp);
-        let vvis_mode_label = if use_fast_vvis && !fast_vrad {
+        let use_fast_vvis = should_use_fast_vvis_for_tool(fast_vvis, prt_counts, is_vvis_pp);
+        let vvis_mode_label = if use_fast_vvis && !fast_vvis {
             "auto -fast"
         } else if use_fast_vvis {
             "-fast"
         } else {
             "full PortalFlow"
         };
+        vvis_mode = Some(vvis_mode_label);
         if let Some((clusters, portals)) = prt_counts {
+            prt_portals = Some(portals);
             log_cb(&format!(
                 "[{}] .prt stats: {} clusters, {} portals ({})",
                 vvis_tag, clusters, portals, vvis_mode_label
@@ -4704,7 +4730,7 @@ pub fn compile_bsp_map_cancellable_with_diag<F: FnMut(&str)>(
                 ));
             }
         }
-        if use_fast_vvis && !fast_vrad {
+        if use_fast_vvis && !fast_vvis {
             if let Some((clusters, portals)) = prt_counts {
                 log_cb(&format!(
                     "[{}] High portal complexity ({} clusters, {} portals): auto-enabling -fast for VVIS (VRAD lighting quality unchanged).",
@@ -4910,12 +4936,17 @@ pub fn compile_bsp_map_cancellable_with_diag<F: FnMut(&str)>(
 
     // 3c. Post-VRAD strict BSP lighting + VHV verification before publishing (always re-reads BSP from disk)
     let t_verify = std::time::Instant::now();
-    let bsp_validation = crate::bsp_lighting::verify_bsp_lighting_with_cache(
+    let mut bsp_validation = crate::bsp_lighting::verify_bsp_lighting_with_cache(
         &bsp_temp,
         hq_light,
         &[addon_dir, &tools.game_dir],
         &mut model_cache,
     )?;
+    bsp_validation.vvis_mode = vvis_mode;
+    bsp_validation.prt_portals = prt_portals;
+    if let Some(fraction) = bsp_validation.mean_visible_fraction {
+        log_cb(&format!("[Visibility] PVS mean visible clusters: {:.1}%", fraction * 100.0));
+    }
     let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
     log_cb(&bsp_validation.format_debug_line());
     for w in &bsp_validation.warnings {
@@ -6219,7 +6250,7 @@ mod v3_stability_tests {
             "gm_test_stab",
             &addon_dir,
             false,
-            false,
+            CompilePasses::default(),
             false,
             "minecraft",
             1.0,
@@ -6297,7 +6328,7 @@ mod v3_stability_tests {
             "gm_test_pub",
             &addon_dir,
             false,
-            false,
+            CompilePasses::default(),
             false,
             "minecraft",
             1.0,
@@ -6320,7 +6351,7 @@ mod v3_stability_tests {
             "gm_test_pub",
             &addon_dir,
             false,
-            false,
+            CompilePasses::default(),
             false,
             "minecraft",
             1.0,
@@ -6341,7 +6372,7 @@ mod v3_stability_tests {
             "gm_test_pub",
             &blocked_addon,
             false,
-            false,
+            CompilePasses::default(),
             false,
             "minecraft",
             1.0,

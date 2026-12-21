@@ -115,6 +115,7 @@ pub struct VmfAtmosphereOptions {
     pub cloud_z: Option<f64>,
     pub sky_name: Option<String>,
     pub emit_core_occluders: bool,
+    pub terrain: Vec<crate::terrain::TerrainBrush>,
 }
 
 impl Default for VmfAtmosphereOptions {
@@ -127,6 +128,7 @@ impl Default for VmfAtmosphereOptions {
             cloud_z: None,
             sky_name: None,
             emit_core_occluders: false,
+            terrain: Vec::new(),
         }
     }
 }
@@ -393,7 +395,7 @@ impl VmfValidator {
                 ));
             }
         }
-        if self.solid_count > 8192 {
+        if self.solid_count > SOURCE_MAX_MAP_BRUSHES {
             problems.push(format!(
                 "Total brushes ({}) exceed Source Engine MAX_MAP_BRUSHES (8192)",
                 self.solid_count
@@ -454,6 +456,11 @@ pub fn build_vmf_checked_with_options(
 
     let sky_bounds = [x_min, x_max, y_min, y_max, z_min, z_max];
     let sky_inner_clamp = [x_min + 2.0, x_max - 2.0, y_min + 2.0, y_max - 2.0, z_min + 2.0, z_max - 2.0];
+
+    let interactive_brushes = params.ladder_boxes.len() + door_brush_count(params.doors) + params.buttons.len();
+    if atmo.terrain.len() + interactive_brushes > SOURCE_MAX_MAP_BRUSHES {
+        return Err("Terrain and interactables exceed Source MAX_MAP_BRUSHES (8192)".into());
+    }
 
     let mut brush_id = 2usize;
     let mut side_id = 20usize;
@@ -521,6 +528,12 @@ visgroups
 		"name" "Hazards"
 		"visgroupid" "7"
 		"color" "255 60 0"
+	}
+	visgroup
+	{
+		"name" "Terrain"
+		"visgroupid" "8"
+		"color" "120 180 80"
 	}
 }
 viewsettings
@@ -627,8 +640,45 @@ viewsettings
         world_brush_count += 1;
     }
 
+    // These are already solid in worldspawn. Keep them out of func_detail, but
+    // include their volume when placing spawns, cubemaps and cavity lights.
+    let mut structural_solids = Vec::with_capacity(atmo.terrain.len());
+    let structural_box = |box_coords| CollisionBox {
+        box_coords,
+        block_class: "terrain".into(),
+        is_walkable: true,
+        is_opaque_roof: true,
+        surface_prop: Default::default(),
+    };
+    for brush in &atmo.terrain {
+        let b = brush.bounds;
+        if !b.iter().all(|v| v.is_finite()) || clamp_box_coords(b, sky_inner_clamp, 1.0) != Some(b) {
+            return Err(format!("Invalid terrain brush or outside skybox: {b:?}"));
+        }
+        let materials = brush.faces.each_ref().map(|face| {
+            face.as_ref().map_or("TOOLS/TOOLSNODRAW", |f| f.material.as_str())
+        });
+        let pixels = brush.faces.each_ref().map(|face| {
+            face.as_ref().map_or([16, 16], |f| f.pixels)
+        });
+        write_box_brush_with_uv(
+            &mut writer,
+            next_brush(),
+            b[0], b[1], b[2], b[3], b[4], b[5],
+            &materials,
+            BrushUvMode::Terrain { scale: eff_scale, pixels },
+            &mut side_id,
+            Some(8),
+            "120 180 80",
+            &mut validator,
+        )
+        .map_err(io_err)?;
+        writer.write_all(b"\n").map_err(io_err)?;
+        structural_solids.push(structural_box(b));
+        world_brush_count += 1;
+    }
+
     // 2. Water worldspawn brushes (animated Minecraft LightmappedGeneric %compilewater)
-    const MAX_VMF_WATER_BRUSHES: usize = 1024;
     const MAX_VMF_CORE_OCCLUDERS: usize = 48;
     let aabb_volume = |b: &[f64; 6]| -> f64 {
         (b[3] - b[0]).abs() * (b[4] - b[1]).abs() * (b[5] - b[2]).abs()
@@ -697,6 +747,7 @@ viewsettings
         for idx in occ_indices {
             let oc = params.core_occluders[idx];
             if let Some(occ) = clamp_box_coords(oc, sky_inner_clamp, 4.0) {
+                structural_solids.push(structural_box(occ));
                 write_box_brush(
                     &mut writer,
                     next_brush(),
@@ -846,11 +897,13 @@ viewsettings
     // Small maps keep one trigger_hurt entity per hazard box. Large maps group compatible
     // boxes (same kind, damage, damage_type) into spatially local multi-solid entities so
     // exact hazard volumes and gaps are preserved without blowing Source's entity limit.
-    let reserved_non_hazard_brushes = world_brush_count
-        + params.ladder_boxes.len()
-        + params.doors.len()
-        + params.buttons.len()
-        + 16;
+    let required_brushes = world_brush_count + interactive_brushes;
+    if required_brushes > SOURCE_MAX_MAP_BRUSHES {
+        return Err(format!(
+            "World and interactable brushes ({required_brushes}) exceed Source MAX_MAP_BRUSHES (8192)"
+        ));
+    }
+    let reserved_non_hazard_brushes = required_brushes + 16;
     let max_hazard_brushes = SOURCE_MAX_MAP_BRUSHES.saturating_sub(reserved_non_hazard_brushes);
     let (hazard_batches, valid_hazard_count, _planned_hazard_brushes) =
         plan_hazard_batches(params.hazard_boxes, sky_inner_clamp, max_hazard_brushes);
@@ -919,13 +972,8 @@ viewsettings
     // 6. func_detail batches for collision brushes (overflow + fallback chunks + forced VMF brushes) & ladders
     // Note: info_node entities are intentionally omitted so GMod does not trigger
     // "Node Graph out of Date. Rebuilding..." on load without a prebuilt .ain.
-    let other_brushes = world_brush_count
-        + hazard_count
-        + params.ladder_boxes.len()
-        + params.doors.len()
-        + params.buttons.len()
-        + 8;
-    let max_collision_brushes = 8192usize.saturating_sub(other_brushes);
+    let other_brushes = required_brushes + hazard_count + 8;
+    let max_collision_brushes = SOURCE_MAX_MAP_BRUSHES.saturating_sub(other_brushes);
 
     let mut batch_count = 0usize;
     let flush_func_detail_batch = |writer: &mut BufWriter<std::fs::File>,
@@ -954,7 +1002,9 @@ viewsettings
     let col_mats: [String; crate::collision::SurfaceProp::ALL.len()] = std::array::from_fn(|i| {
         format!("{}/col_{}", clean_cat, crate::collision::SurfaceProp::ALL[i].as_source_str())
     });
+    let collision_count: usize;
     if params.force_vmf_brushes || params.chunks.is_empty() {
+        collision_count = params.all_solid_boxes.len();
         let mut sorted_boxes: Vec<&CollisionBox> = params.all_solid_boxes.iter().collect();
         if sorted_boxes.len() > max_collision_brushes {
             sorted_boxes.sort_by(|a, b| {
@@ -994,8 +1044,8 @@ viewsettings
         flush_func_detail_batch(&mut writer, &mut solid_buf, &mut batch_count, &mut next_ent, &mut validator)?;
     } else {
         // Batch overflow/fallback boxes per chunk for spatial locality, enforcing budget
-        let total_overflow: usize = params.chunks.iter().map(|ch| ch.overflow_boxes.len()).sum();
-        if total_overflow <= max_collision_brushes {
+        collision_count = params.chunks.iter().map(|ch| ch.overflow_boxes.len()).sum();
+        if collision_count <= max_collision_brushes {
             for ch in params.chunks {
                 if ch.overflow_boxes.is_empty() {
                     continue;
@@ -1559,12 +1609,13 @@ viewsettings
     }
 
     // 9. Resolve safe spawn points above solid walkable surfaces
+    let solids: Vec<_> = params.all_solid_boxes.iter().chain(&structural_solids).collect();
     let spawns = resolve_spawn_points(
         params.spawn_points_source,
         params.bounds_min,
         params.bounds_max,
         sky_bounds,
-        params.all_solid_boxes,
+        &solids,
         params.water_pools,
         params.hazard_boxes,
         eff_scale,
@@ -1767,6 +1818,9 @@ viewsettings
         if too_close {
             continue;
         }
+        if is_hull_blocked(cx, cy, cz - 0.1, 0.1, 0.2, &solids) {
+            continue;
+        }
         placed_cubemaps.push([cx, cy, cz]);
         write_entity_bytes(
             &mut writer,
@@ -1817,7 +1871,7 @@ viewsettings
         let fill_lights = compute_ambient_cavity_lights(
             params.bounds_min,
             params.bounds_max,
-            params.all_solid_boxes,
+            &solids,
             &params.lights[..emitted_lights_count],
             eff_scale,
             max_fill_lights,
@@ -1851,6 +1905,11 @@ viewsettings
 
     writer.flush().map_err(io_err)?;
     let mut problems = validator.into_problems();
+    if collision_count > max_collision_brushes {
+        problems.push(format!(
+            "Collision brushes truncated: {max_collision_brushes} of {collision_count} fit the Source brush budget"
+        ));
+    }
     // Surface native water brush cap if caller explicitly passed > MAX_VMF_WATER_BRUSHES.
     // In hybrid/runtime modes, water_pools is pre-budgeted and all remaining water uses runtime water.
     if params.water_pools.len() > MAX_VMF_WATER_BRUSHES {
@@ -1950,6 +2009,7 @@ enum BrushUvMode {
     Default,
     LocalTile(f64),
     WorldAligned(f64),
+    Terrain { scale: f64, pixels: [[u32; 2]; 6] },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1996,6 +2056,39 @@ fn write_box_brush_with_uv<W: Write>(
         [x_max, y_min, z_min, x_max, y_min, z_max, x_max, y_max, z_max],
     ];
     match uv_mode {
+        BrushUvMode::Terrain { scale, pixels } => {
+            // Minecraft X/Y/Z map to Source X/Z/-Y. The texture's top left
+            // corner is on a block boundary, including in odd-width selections
+            // where the world origin is at the center of the middle block.
+            let axes = [
+                ("1 0 0", x_min, "0 -1 0", -y_max),  // up
+                ("1 0 0", x_min, "0 1 0", y_min),    // down
+                ("1 0 0", x_min, "0 0 -1", -z_max),  // south
+                ("-1 0 0", -x_max, "0 0 -1", -z_max), // north
+                ("0 -1 0", -y_max, "0 0 -1", -z_max), // west
+                ("0 1 0", y_min, "0 0 -1", -z_max),  // east
+            ];
+            let axis = |origin: f64, size: u32| {
+                let size = f64::from(size.max(1));
+                let shift = (-origin / scale).rem_euclid(1.0);
+                let shift = if shift.min(1.0 - shift) < 1e-6 { 0.0 } else { shift };
+                (shift * size, scale / size)
+            };
+            let max_edge = (x_max - x_min).max(y_max - y_min).max(z_max - z_min);
+            let lightmap = if max_edge > 1536.0 { 32 } else { 16 };
+            for (idx, p) in planes.iter().enumerate() {
+                let (u, u0, v, v0) = axes[idx];
+                let (du, su) = axis(u0, pixels[idx][0]);
+                let (dv, sv) = axis(v0, pixels[idx][1]);
+                let sid = *side_id;
+                *side_id += 1;
+                writeln!(
+                    out,
+                    "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{sid}\"\n\t\t\t\"plane\" \"({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2}) ({:.2} {:.2} {:.2})\"\n\t\t\t\"material\" \"{}\"\n\t\t\t\"uaxis\" \"[{u} {du:.6}] {su:.9}\"\n\t\t\t\"vaxis\" \"[{v} {dv:.6}] {sv:.9}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"{lightmap}\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}",
+                    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], face_materials[idx]
+                )?;
+            }
+        }
         BrushUvMode::LocalTile(uv_scale) => {
             let s = if uv_scale > 0.0 { uv_scale } else { 39.37 / 16.0 };
             let u_xp = (-x_min / s).rem_euclid(16.0);
@@ -2306,7 +2399,7 @@ fn resolve_spawn_points(
     bmin: [f64; 3],
     bmax: [f64; 3],
     sky_bounds: [f64; 6],
-    solids: &[CollisionBox],
+    solids: &[&CollisionBox],
     waters: &[[f64; 6]],
     hazards: &[HazardBox],
     eff_scale: f64,
@@ -2355,7 +2448,6 @@ fn resolve_spawn_points(
         in_haz || deep_water
     };
 
-    let all_solid_refs: Vec<&CollisionBox> = solids.iter().collect();
     let mut accepted: Vec<[f64; 3]> = Vec::new();
 
     for &[raw_x, raw_y, raw_z] in preferred {
@@ -2366,11 +2458,11 @@ fn resolve_spawn_points(
         let py = raw_y.clamp(iy_min, iy_max);
         let pz = clamp_z(raw_z);
 
-        let chosen_z = if all_solid_refs.is_empty() {
+        let chosen_z = if solids.is_empty() {
             (!is_hazard_or_water(px, py, pz)).then_some(pz)
         } else {
             // Use actual collision height, including snow layers, slabs and paths.
-            find_top_surface_at(px, py, &all_solid_refs, iz_max, Some(pz), hull_half, hull_height)
+            find_top_surface_at(px, py, solids, iz_max, Some(pz), hull_half, hull_height)
                 .map(&clamp_z)
                 .filter(|&fz| !is_hazard_or_water(px, py, fz))
         };
@@ -2394,13 +2486,14 @@ fn resolve_spawn_points(
     if accepted.len() < min_spawns && !solids.is_empty() {
         let filtered: Vec<&CollisionBox> = solids
             .iter()
+            .copied()
             .filter(|b| {
                 let c = b.box_coords;
                 c[3] >= ax - 600.0 && c[0] <= ax + 600.0 && c[4] >= ay - 600.0 && c[1] <= ay + 600.0
             })
             .collect();
         let local_boxes: &[&CollisionBox] = if filtered.is_empty() {
-            &all_solid_refs
+            solids
         } else {
             &filtered
         };
@@ -2482,6 +2575,7 @@ fn resolve_spawn_points(
         ];
         let pad_boxes: Vec<&CollisionBox> = solids
             .iter()
+            .copied()
             .filter(|b| {
                 let c = b.box_coords;
                 c[3] >= base_x - 96.0 && c[0] <= base_x + 96.0 && c[4] >= base_y - 96.0 && c[1] <= base_y + 96.0
@@ -2537,7 +2631,7 @@ fn merge_z_intervals(boxes: &[&CollisionBox]) -> Vec<(f64, f64)> {
 fn compute_ambient_cavity_lights(
     bmin: [f64; 3],
     bmax: [f64; 3],
-    solids: &[CollisionBox],
+    solids: &[&CollisionBox],
     existing_lights: &[BlockLight],
     scale: f64,
     max_fill_lights: usize,
@@ -2572,7 +2666,7 @@ fn compute_ambient_cavity_lights(
     // Populate 2D (nx x ny) spatial bucket grid in one O(N) pass over solids.
     let mut roof_grid: Vec<Vec<&CollisionBox>> = vec![Vec::new(); nx * ny];
     let mut floor_grid: Vec<Vec<&CollisionBox>> = vec![Vec::new(); nx * ny];
-    for b in solids {
+    for &b in solids {
         let c = b.box_coords;
         let bx0 = c[0].min(c[3]) - col_margin;
         let bx1 = c[0].max(c[3]) + col_margin;
@@ -2733,6 +2827,29 @@ const MAX_GROUPED_HAZARD_ENTITIES: usize = 256;
 const MAX_BRUSHES_PER_HAZARD_ENTITY: usize = 64;
 const HAZARD_SPATIAL_CELL_HU: f64 = 1024.0;
 const SOURCE_MAX_MAP_BRUSHES: usize = 8192;
+const MAX_VMF_WATER_BRUSHES: usize = 1024;
+
+fn door_brush_count(doors: &[InteractableDoor]) -> usize {
+    // A gate has seven visible parts and one invisible collision extension.
+    doors.iter().map(|door| {
+        if door.short_type.to_ascii_lowercase().contains("fence_gate") { 8 } else { 1 }
+    }).sum()
+}
+
+pub(crate) fn terrain_brush_budget(
+    collision: &crate::collision::WorldCollisionResult,
+    features: &crate::mesher::ExtractedFeatures,
+    force_vmf_brushes: bool,
+) -> usize {
+    // Leave room for the sky enclosure, hints, gameplay solids, and margin
+    // used by hazard batching. Overflow from StudioMDL is checked at VMF time.
+    let reserved = 12 + 11 + 16
+        + collision.water_pools.len().min(MAX_VMF_WATER_BRUSHES)
+        + collision.ladder_boxes.len() + collision.hazard_boxes.len()
+        + door_brush_count(&features.doors) + features.buttons.len()
+        + if force_vmf_brushes { collision.all_solid_boxes.len() } else { 0 };
+    SOURCE_MAX_MAP_BRUSHES.saturating_sub(reserved)
+}
 
 struct HazardEntityBatch<'a> {
     #[allow(dead_code)]
@@ -2876,6 +2993,117 @@ fn gate_has_openings_on_both_axes() {
         for u in [1., 8., 15.] {
             assert!(solid(u, 10.) && !solid(u, 3.));
         }
+    }
+}
+
+#[cfg(test)]
+mod terrain_tests {
+    use super::*;
+    use crate::terrain::{BrushFace, TerrainBrush};
+
+    fn brush(bounds: [f64; 6]) -> TerrainBrush {
+        TerrainBrush {
+            bounds,
+            faces: std::array::from_fn(|i| Some(BrushFace {
+                material: format!("custom_mc/test/face_{i}"),
+                pixels: [32, 16],
+            })),
+        }
+    }
+
+    fn render(terrain: Vec<TerrainBrush>, lights: &[BlockLight]) -> Result<String, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terrain.vmf");
+        let params = VmfBuildParams {
+            output_vmf: &path,
+            category: "custom_mc/test",
+            bounds_min: [-128., -128., 0.],
+            bounds_max: [128., 128., 256.],
+            chunks: &[],
+            all_solid_boxes: &[],
+            ladder_boxes: &[],
+            water_pools: &[],
+            hazard_boxes: &[],
+            core_occluders: &[],
+            doors: &[],
+            buttons: &[],
+            lights,
+            spawn_points_source: &[[-96., 0., 8.]],
+            lighting_style: "night",
+            hq_light: true,
+            scale_factor: 32.,
+            force_vmf_brushes: true,
+        };
+        let opts = VmfAtmosphereOptions { terrain, ..Default::default() };
+        let problems = build_vmf_checked_with_options(&params, 0., 90., &opts)?;
+        assert!(problems.is_empty(), "{problems:?}");
+        Ok(std::fs::read_to_string(path).unwrap())
+    }
+
+    fn entities<'a>(vmf: &'a str, class: &str) -> Vec<&'a str> {
+        let marker = format!("\"classname\" \"{class}\"");
+        vmf.split("\nentity\n")
+            .skip(1)
+            .filter_map(|s| s.split_once(&marker).map(|(_, rest)| rest))
+            .collect()
+    }
+
+    #[test]
+    fn terrain_uses_worldspawn_with_tiled_uvs_and_preserves_lighting() {
+        let mut floor = brush([-112., -32., 0., 112., 32., 32.]);
+        floor.faces[1] = None;
+        let lights = [BlockLight {
+            pos: [0., 0., 80.],
+            color: "255 180 120".into(),
+            brightness: 130,
+            dist50: 120,
+            dist0: 360,
+        }];
+        let baseline = render(vec![], &lights).unwrap();
+        let vmf = render(vec![floor], &lights).unwrap();
+        let world = vmf.split_once("\nentity\n").unwrap().0;
+        let solid = world.split("\tsolid\n").find(|s| s.contains("custom_mc/test/face_0")).unwrap();
+        let faces: Vec<_> = solid.split("\t\tside\n").skip(1).collect();
+        assert_eq!(faces.len(), 6);
+        assert!(faces[0].contains("(-112.00 32.00 32.00) (112.00 32.00 32.00) (112.00 -32.00 32.00)"));
+        assert!(faces[0].contains("\"uaxis\" \"[1 0 0 16.000000] 1.000000000\""));
+        assert!(faces[0].contains("\"vaxis\" \"[0 -1 0 0.000000] 2.000000000\""));
+        assert!(faces[1].contains("\"material\" \"TOOLS/TOOLSNODRAW\""));
+        for (i, axis) in [(2, "1 0 0"), (3, "-1 0 0"), (4, "0 -1 0"), (5, "0 1 0")] {
+            assert!(faces[i].contains(&format!("\"material\" \"custom_mc/test/face_{i}\"")));
+            assert!(faces[i].contains(&format!("\"uaxis\" \"[{axis} ")));
+            assert!(faces[i].contains("\"vaxis\" \"[0 0 -1 0.000000] 2.000000000\""));
+        }
+        assert_eq!(solid.matches("\"lightmapscale\" \"16\"").count(), 6);
+        assert!(entities(&vmf, "func_detail").is_empty());
+        assert!(entities(&vmf, "info_player_start")[0].contains("\"origin\" \"-96.0 0.0 34.0\""));
+        for class in ["light_environment", "light"] {
+            let expected = entities(&baseline, class);
+            assert_eq!(expected.len(), 1);
+            assert_eq!(entities(&vmf, class), expected);
+        }
+    }
+
+    #[test]
+    fn terrain_prevents_buried_cubemaps_and_cavity_lights() {
+        let mut terrain = vec![
+            brush([-128., -128., 0., 128., 128., 32.]),
+            brush([-128., -128., 224., 128., 128., 256.]),
+        ];
+        let cavity = render(terrain.clone(), &[]).unwrap();
+        terrain.push(brush([-32., -32., 32., 32., 32., 224.]));
+        let filled = render(terrain, &[]).unwrap();
+        for class in ["env_cubemap", "light"] {
+            assert_eq!(entities(&cavity, class).len(), 1);
+            assert!(entities(&filled, class).is_empty());
+        }
+    }
+
+    #[test]
+    fn terrain_cannot_be_silently_truncated() {
+        let floor = brush([-128., -128., 0., 128., 128., 32.]);
+        let error = render(vec![floor; SOURCE_MAX_MAP_BRUSHES + 1], &[]).unwrap_err();
+        assert!(error.contains("MAX_MAP_BRUSHES"));
     }
 }
 

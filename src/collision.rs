@@ -1311,6 +1311,7 @@ pub fn build_world_collision_with_water_mode(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_world_collision_with_options(
     grid: &VoxelGrid,
@@ -1321,6 +1322,45 @@ pub fn build_world_collision_with_options(
     chunk_size: usize,
     water_mode: WaterMode,
     seal_cut_boundaries: bool,
+) -> WorldCollisionResult {
+    build_collision(
+        grid, resolved_models, snapshot, origin_mc, scale, chunk_size, water_mode,
+        seal_cut_boundaries, &[], true,
+    )
+}
+
+/// One bit per voxel in grid order, least significant bit first. World brushes
+/// already provide collision, but their voxels still occlude adjacent blocks.
+#[allow(clippy::too_many_arguments)]
+pub fn build_world_collision_with_terrain(
+    grid: &VoxelGrid,
+    resolved_models: Option<&[crate::assets::ResolvedBlockModel]>,
+    snapshot: Option<&crate::snapshot::LoadedModSnapshot>,
+    origin_mc: [f64; 3],
+    scale: f64,
+    chunk_size: usize,
+    water_mode: WaterMode,
+    seal_cut_boundaries: bool,
+    terrain_bits: &[u64],
+) -> WorldCollisionResult {
+    build_collision(
+        grid, resolved_models, snapshot, origin_mc, scale, chunk_size, water_mode,
+        seal_cut_boundaries, terrain_bits, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_collision(
+    grid: &VoxelGrid,
+    resolved_models: Option<&[crate::assets::ResolvedBlockModel]>,
+    snapshot: Option<&crate::snapshot::LoadedModSnapshot>,
+    origin_mc: [f64; 3],
+    scale: f64,
+    chunk_size: usize,
+    water_mode: WaterMode,
+    seal_cut_boundaries: bool,
+    terrain_bits: &[u64],
+    emit_core_occluders: bool,
 ) -> WorldCollisionResult {
     let chunk_size = chunk_size.max(1);
     let c = grid.coords;
@@ -1626,7 +1666,18 @@ pub fn build_world_collision_with_options(
                     let m = &pal_meta[src_slice[i] as usize];
                     let mut f = 0u8;
                     match m.solid_class {
-                        SolidClass::FullOpaque => f |= FLAG_FULL_OPAQUE,
+                        SolidClass::FullOpaque => {
+                            // Neighbor checks need the full grid, even across a
+                            // chunk boundary. Only the shell excludes world brushes.
+                            f |= FLAG_FULL_OPAQUE;
+                            let idx = y_base + i;
+                            let in_brush = terrain_bits
+                                .get(idx >> 6)
+                                .is_some_and(|word| word & (1u64 << (idx & 63)) != 0);
+                            if !in_brush {
+                                f |= FLAG_SHELL_OPAQUE;
+                            }
+                        }
                         SolidClass::FullLeaves => f |= FLAG_LEAVES,
                         _ => {}
                     }
@@ -1709,7 +1760,7 @@ pub fn build_world_collision_with_options(
                     for lx in 0..cw {
                         let f = flags[src_off + lx];
                         let sp_bit = 1u16 << (pal_meta[grid.blocks[src_off + lx] as usize].surface_prop as usize);
-                        if (f & FLAG_FULL_OPAQUE) != 0 {
+                        if (f & FLAG_SHELL_OPAQUE) != 0 {
                             chunk_opaque_sp |= sp_bit;
                         } else if (f & FLAG_LEAVES) != 0 {
                             chunk_leaves_sp |= sp_bit;
@@ -1749,7 +1800,7 @@ pub fn build_world_collision_with_options(
                             for lx in 0..cw {
                                 let idx = src_off + lx;
                                 let hit = if is_shell {
-                                    (flags[idx] & FLAG_FULL_OPAQUE) != 0
+                                    (flags[idx] & FLAG_SHELL_OPAQUE) != 0
                                         && pal_meta[grid.blocks[idx] as usize].surface_prop == sp
                                         && !(x0 + lx > 0
                                             && x0 + lx + 1 < sx
@@ -1870,7 +1921,9 @@ pub fn build_world_collision_with_options(
                         let row = (gy * sz + gz) * sx + x0;
                         for lx in 0..cw {
                             let v_idx = row + lx;
-                            if is_snap_idx(v_idx) {
+                            // Eight-layer snow is a full cube already handled
+                            // by either the opaque shell or a world brush.
+                            if is_snap_idx(v_idx) || flags[v_idx] & FLAG_FULL_OPAQUE != 0 {
                                 continue;
                             }
                             let l = pal_meta[grid.blocks[v_idx] as usize].snow_layers;
@@ -2498,7 +2551,7 @@ pub fn build_world_collision_with_options(
     // 3. Buried opaque core occluders on 4x4x4 macro grid (parallel, zero full-volume erosion buffers)
     // A voxel survives 2 passes of 6-neighbor erosion iff all voxels within Manhattan distance <= 2 are FULL_OPAQUE.
     let mut core_occluders: Vec<[f64; 6]> = Vec::new();
-    if sx >= 8 && sy >= 8 && sz >= 8 {
+    if emit_core_occluders && sx >= 8 && sy >= 8 && sz >= 8 {
         let csx = sx / 4;
         let csy = sy / 4;
         let csz = sz / 4;
@@ -3348,6 +3401,71 @@ mod tests {
             props.insert((*k).to_string(), (*v).to_string());
         }
         BlockState::new(name.to_string(), props)
+    }
+
+    fn stone_grid(sx: usize, sy: usize, sz: usize) -> VoxelGrid {
+        VoxelGrid {
+            coords: WorldCoords {
+                min_x: 0, min_y: 0, min_z: 0,
+                max_x: sx as i32 - 1, max_y: sy as i32 - 1, max_z: sz as i32 - 1,
+            },
+            palette: vec![mk("minecraft:air", &[]), mk("minecraft:stone", &[])],
+            air_id: 0,
+            blocks: vec![1; sx * sy * sz],
+            biome_palette: vec!["minecraft:plains".to_owned()],
+            biomes: vec![0; sx * sy * sz],
+            signs: HashMap::new(),
+            player_spawn_mc: None,
+        }
+    }
+
+    #[test]
+    fn terrain_still_encloses_neighbors_across_chunk_boundaries() {
+        let grid = stone_grid(3, 3, 3);
+        // Only the corner and the buried center are left for prop collision.
+        let terrain = ((1u64 << 27) - 1) & !((1u64 << 13) | 1);
+        let col = build_world_collision_with_terrain(
+            &grid, None, None, [0.0; 3], 1.0, 1, WaterMode::Auto, true, &[terrain],
+        );
+        assert_eq!(col.all_solid_boxes.len(), 1);
+        assert!(col.per_chunk[&(1, 1)].is_empty());
+        let corner = &col.per_chunk[&(0, 0)][0];
+        assert_eq!(corner.box_coords, [0.0, -1.0, 0.0, 1.0, 0.0, 1.0]);
+        assert!(!corner.is_walkable);
+    }
+
+    #[test]
+    fn terrain_mask_splits_collision_at_word_boundaries_including_full_snow() {
+        let mut grid = stone_grid(66, 1, 1);
+        grid.palette.push(mk("minecraft:snow", &[("layers", "8")]));
+        grid.blocks[64..].fill(2);
+        let col = build_world_collision_with_terrain(
+            &grid, None, None, [0.0; 3], 1.0, 128, WaterMode::Auto, false, &[1 << 63, 1],
+        );
+        // The last stone and first snow voxel use structural brushes.
+        let mut coverage = [0; 66];
+        for b in &col.all_solid_boxes {
+            let [x0, _, _, x1, _, _] = b.box_coords;
+            for count in &mut coverage[x0 as usize..x1 as usize] {
+                *count += 1;
+            }
+        }
+        let mut expected = [1; 66];
+        expected[63..65].fill(0);
+        assert_eq!(coverage, expected);
+    }
+
+    #[test]
+    fn empty_terrain_mask_keeps_the_shell_without_generating_unused_cores() {
+        let grid = stone_grid(16, 12, 16);
+        let legacy = build_world_collision(&grid, [0.0; 3], 1.0);
+        assert_eq!(legacy.core_occluders.len(), 1);
+        let col = build_world_collision_with_terrain(
+            &grid, None, None, [0.0; 3], 1.0, 64, WaterMode::Auto, false, &[],
+        );
+        assert!(col.core_occluders.is_empty());
+        assert!(col.all_solid_boxes.iter().map(|b| b.box_coords)
+            .eq(legacy.all_solid_boxes.iter().map(|b| b.box_coords)));
     }
 
     #[test]

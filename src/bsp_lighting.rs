@@ -13,6 +13,7 @@ const LUMP_COUNT: usize = 64;
 const LUMP_ENTITIES: usize = 0;
 #[allow(dead_code)]
 const LUMP_PLANES: usize = 1;
+const LUMP_VISIBILITY: usize = 4;
 #[allow(dead_code)]
 const LUMP_NODES: usize = 5;
 const LUMP_FACES: usize = 7;
@@ -250,6 +251,11 @@ pub struct LightingStitchPassStats {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct BspLightingValidation {
     pub bsp_version: i32,
+    pub visibility_bytes: usize,
+    pub visibility_clusters: Option<usize>,
+    pub mean_visible_fraction: Option<f64>,
+    pub vvis_mode: Option<&'static str>,
+    pub prt_portals: Option<usize>,
     pub ldr_lighting_bytes: usize,
     pub hdr_lighting_bytes: usize,
     pub ldr_worldlights_bytes: usize,
@@ -286,10 +292,19 @@ pub struct BspLightingValidation {
 
 impl BspLightingValidation {
     pub fn format_debug_line(&self) -> String {
+        let count = |n: Option<usize>| n.map_or_else(|| "-".into(), |v| v.to_string());
+        let pvs = self.mean_visible_fraction.map_or_else(
+            || "-".into(),
+            |fraction| format!("{:.2}%", 100.0 * fraction),
+        );
         format!(
-            "[BspVerify] ok={} ver={} ldr_light={}B hdr_light={}B ldr_wl={}B hdr_wl={}B ldr_faces={}B hdr_faces={}B props={} (excl={}, unsup={}) vhv_ldr={}/{} (miss={}) vhv_hdr={}/{} (miss={}) invalid_vhv={} dup_vhv={} orphan_vhv={} multi_lod_vhv={} (max_lods={}) pak_entries={} model_check={} errors={} warnings={} bsp_read={:.1}ms zip_check={:.1}ms",
+            "[BspVerify] ok={} ver={} vis={}B clusters={} mean_pvs={pvs} vvis={} portals={} ldr_light={}B hdr_light={}B ldr_wl={}B hdr_wl={}B ldr_faces={}B hdr_faces={}B props={} (excl={}, unsup={}) vhv_ldr={}/{} (miss={}) vhv_hdr={}/{} (miss={}) invalid_vhv={} dup_vhv={} orphan_vhv={} multi_lod_vhv={} (max_lods={}) pak_entries={} model_check={} errors={} warnings={} bsp_read={:.1}ms zip_check={:.1}ms",
             self.ok,
             self.bsp_version,
+            self.visibility_bytes,
+            count(self.visibility_clusters),
+            self.vvis_mode.unwrap_or("-"),
+            count(self.prt_portals),
             self.ldr_lighting_bytes,
             self.hdr_lighting_bytes,
             self.ldr_worldlights_bytes,
@@ -393,6 +408,12 @@ pub fn verify_bsp_lighting_with_cache(
         }
     }
 
+    let vis = lumps[LUMP_VISIBILITY];
+    val.visibility_bytes = vis.filelen.max(0) as usize;
+    if let Some((clusters, fraction)) = visibility_stats(&bsp_bytes, vis) {
+        val.visibility_clusters = Some(clusters);
+        val.mean_visible_fraction = Some(fraction);
+    }
     val.ldr_lighting_bytes = lumps[LUMP_LIGHTING].filelen.max(0) as usize;
     val.hdr_lighting_bytes = lumps[LUMP_LIGHTING_HDR].filelen.max(0) as usize;
     val.ldr_worldlights_bytes = lumps[LUMP_WORLDLIGHTS].filelen.max(0) as usize;
@@ -1964,9 +1985,7 @@ impl LightingStitchReport {
 struct LumpHeader {
     fileofs: i32,
     filelen: i32,
-    #[allow(dead_code)]
     version: i32,
-    #[allow(dead_code)]
     fourcc: [u8; 4],
 }
 
@@ -2363,6 +2382,69 @@ fn lump_range(lump: LumpHeader, total_len: usize) -> Option<(usize, usize)> {
         return None;
     }
     Some((start, end))
+}
+
+/// Sample the fraction of potentially visible clusters from up to 256 viewpoints.
+/// Diagnostics must not reject maps that omit or compress VIS.
+fn visibility_stats(bsp: &[u8], lump: LumpHeader) -> Option<(usize, f64)> {
+    if lump.version != 0 || lump.fourcc != [0; 4] {
+        return None;
+    }
+    let (start, end) = lump_range(lump, bsp.len())?;
+    let vis = &bsp[start..end];
+    let clusters = usize::try_from(read_i32_le(vis, 0)?).ok()?;
+    // Bound the offset table and sampled work even on unreasonable headers.
+    if !(1..=65_536).contains(&clusters) {
+        return None;
+    }
+    // dvis_t contains two offsets per cluster, PVS then PAS. Shared rows
+    // are legal. Bound each read by the next distinct offset of either type.
+    let header = 4 + 8 * clusters;
+    let table = vis.get(4..header)?;
+    let mut bounds = Vec::with_capacity(2 * clusters + 1);
+    for pair in table.as_chunks::<8>().0 {
+        for field in [0, 4] {
+            let raw = read_i32_le(pair, field)?;
+            if field == 4 && raw == -1 {
+                continue;
+            }
+            let offset = usize::try_from(raw).ok()?;
+            if !(header..vis.len()).contains(&offset) {
+                return None;
+            }
+            bounds.push(offset);
+        }
+    }
+    bounds.push(vis.len());
+    bounds.sort_unstable();
+    bounds.dedup();
+
+    let samples = clusters.min(256);
+    let row_len = clusters.div_ceil(8);
+    let last_mask = u8::MAX >> (row_len * 8 - clusters);
+    let mut visible = 0usize;
+    for i in 0..samples {
+        let cluster = i * (clusters - 1) / (samples - 1).max(1);
+        let begin = read_i32_le(table, cluster * 8)? as usize;
+        let end = *bounds.get(bounds.binary_search(&begin).ok()? + 1)?;
+        let mut row = vis.get(begin..end)?.iter();
+        let mut remaining = row_len;
+        while remaining != 0 {
+            let byte = *row.next()?;
+            if byte == 0 {
+                let run = usize::from(*row.next()?);
+                if run == 0 {
+                    return None;
+                }
+                remaining = remaining.checked_sub(run)?;
+            } else {
+                remaining -= 1;
+                let bits = if remaining == 0 { byte & last_mask } else { byte };
+                visible += bits.count_ones() as usize;
+            }
+        }
+    }
+    Some((clusters, visible as f64 / (samples * clusters) as f64))
 }
 
 fn parse_static_props(data: &[u8], gl_lump: LumpHeader) -> Result<Vec<StaticPropEntry>, String> {
@@ -5712,6 +5794,84 @@ mod tests {
     }
 
     #[test]
+    fn verification_reports_pvs_without_counting_pas_or_padding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("visibility.bsp");
+        let mut bsp = vec![0u8; BSP_HEADER_LEN];
+        bsp[..4].copy_from_slice(b"VBSP");
+        bsp[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let mut push = |index: usize, data: &[u8]| {
+            let h = 8 + index * 16;
+            let start = bsp.len() as i32;
+            bsp[h..h + 4].copy_from_slice(&start.to_le_bytes());
+            bsp[h + 4..h + 8].copy_from_slice(&(data.len() as i32).to_le_bytes());
+            bsp.extend_from_slice(data);
+        };
+        // Eight clusters see one another. The other two see only each other.
+        // PAS contains every cluster and the final byte has six padding bits.
+        let mut vis = 10i32.to_le_bytes().to_vec();
+        for i in 0..10 {
+            let pvs: i32 = if i < 8 { 84 } else { 87 };
+            vis.extend_from_slice(&pvs.to_le_bytes());
+            vis.extend_from_slice(&90i32.to_le_bytes());
+        }
+        vis.extend_from_slice(&[255, 0, 1, 0, 1, 255, 255, 255]);
+        push(LUMP_LIGHTING, &[1; 16]);
+        push(LUMP_VISIBILITY, &vis);
+        std::fs::write(&path, &bsp).unwrap();
+        let stats = verify_bsp_lighting(&path, false).unwrap();
+        assert!(stats.ok);
+        assert_eq!(stats.visibility_bytes, vis.len());
+        assert_eq!(stats.visibility_clusters, Some(10));
+        assert_eq!(stats.mean_visible_fraction, Some(0.68));
+        assert!(stats.format_debug_line().contains("mean_pvs=68.00%"));
+
+        bsp[8 + 16 * LUMP_VISIBILITY + 12] = 1; // compressed lump
+        std::fs::write(&path, &bsp).unwrap();
+        let compressed = verify_bsp_lighting(&path, false).unwrap();
+        assert!(compressed.ok);
+        assert_eq!(compressed.visibility_bytes, vis.len());
+        assert_eq!(compressed.visibility_clusters, None);
+        assert_eq!(compressed.mean_visible_fraction, None);
+    }
+
+    #[test]
+    fn pvs_samples_both_ends_of_large_cluster_tables() {
+        let clusters = 512i32;
+        let header = 4 + 8 * clusters;
+        let mut vis = clusters.to_le_bytes().to_vec();
+        for i in 0..clusters {
+            let offset = if i == 0 || i == clusters - 1 { header } else { header + 64 };
+            vis.extend_from_slice(&offset.to_le_bytes());
+            vis.extend_from_slice(&(-1i32).to_le_bytes());
+        }
+        vis.extend_from_slice(&[255; 64]);
+        vis.extend_from_slice(&[0, 64]);
+        let lump = LumpHeader { fileofs: 0, filelen: vis.len() as i32, version: 0, fourcc: [0; 4] };
+        assert_eq!(visibility_stats(&vis, lump), Some((512, 2.0 / 256.0)));
+    }
+
+    #[test]
+    fn pvs_rejects_bad_offsets_and_invalid_or_truncated_runs() {
+        let read = |offset: i32, row: &[u8]| {
+            let mut vis = 1i32.to_le_bytes().to_vec();
+            vis.extend_from_slice(&offset.to_le_bytes());
+            vis.extend_from_slice(&(12 + row.len() as i32).to_le_bytes());
+            vis.extend_from_slice(row);
+            vis.push(1); // PAS must never be consumed to complete a PVS row
+            let lump = LumpHeader { fileofs: 0, filelen: vis.len() as i32, version: 0, fourcc: [0; 4] };
+            visibility_stats(&vis, lump)
+        };
+        assert_eq!(read(12, &[1]), Some((1, 1.0)));
+        for offset in [-1, 0, 11, 14, i32::MAX] {
+            assert_eq!(read(offset, &[1]), None);
+        }
+        assert_eq!(read(12, &[0]), None);
+        assert_eq!(read(12, &[0, 0]), None);
+        assert_eq!(read(12, &[0, 2]), None);
+    }
+
+    #[test]
     fn test_verify_bsp_lighting_ldr_hdr_and_failure_cases() {
         let tmp = tempfile::tempdir().unwrap();
         let make_bsp = |name: &str, ldr_len: i32, hdr_len: i32, pak: &[u8]| -> PathBuf {
@@ -5740,6 +5900,9 @@ mod tests {
         let valid_ldr = make_bsp("ldr_ok.bsp", 16, 0, &[]);
         let v = verify_bsp_lighting(&valid_ldr, false).unwrap();
         assert!(v.ok && v.ldr_lighting_bytes == 16 && v.hdr_lighting_bytes == 0);
+        assert_eq!(v.visibility_bytes, 0);
+        assert_eq!(v.visibility_clusters, None);
+        assert_eq!(v.mean_visible_fraction, None);
         assert!(!verify_bsp_lighting(&valid_ldr, true).unwrap().ok);
 
         let valid_hdr = make_bsp("hdr_ok.bsp", 16, 24, &[]);

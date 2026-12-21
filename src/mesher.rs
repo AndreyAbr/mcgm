@@ -141,6 +141,7 @@ pub struct ExtractedFeatures {
     pub door_block_names: HashSet<String>,
     pub door_voxels: HashSet<(i32, i32, i32)>,
     pub skip_mesh_bits: Vec<u64>,
+    pub(crate) reachable_bits: Vec<u64>,
     pub buttons: Vec<InteractableButton>,
     pub lights: Vec<BlockLight>,
     pub light_report: lighting::LightSelectionReport,
@@ -859,7 +860,7 @@ use lighting::RawLightCandidate;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct Vegetation([[u8; 3]; 2]);
 
-fn vegetation_palette(grid: &VoxelGrid, colormaps: Option<&BiomeColormaps>) -> Vec<Vegetation> {
+pub(crate) fn vegetation_palette(grid: &VoxelGrid, colormaps: Option<&BiomeColormaps>) -> Vec<Vegetation> {
     grid.biome_palette
         .iter()
         .map(|name| {
@@ -892,7 +893,7 @@ fn blend_axis(i: usize, size: usize, min: i32, compact: bool) -> [(usize, u16); 
     samples
 }
 
-fn blend_at(
+pub(crate) fn blend_at(
     grid: &VoxelGrid,
     colors: &[Vegetation],
     x: usize,
@@ -936,7 +937,7 @@ fn remember_blend(set: &mut BTreeSet<Vegetation>, color: Vegetation) {
     }
 }
 
-fn mixed_tint(source: crate::atlas::TintSource, color: Vegetation) -> Option<[u8; 3]> {
+pub(crate) fn mixed_tint(source: crate::atlas::TintSource, color: Vegetation) -> Option<[u8; 3]> {
     match source {
         crate::atlas::TintSource::Grass => Some(color.0[0]),
         crate::atlas::TintSource::Foliage => Some(color.0[1]),
@@ -1959,7 +1960,7 @@ fn is_full_block_light_emitter(s: &str) -> bool {
         || s.ends_with("_copper_bulb")
 }
 
-fn block_light_spec(bs: &BlockState) -> Option<(&'static str, i32, u8)> {
+pub(crate) fn block_light_spec(bs: &BlockState) -> Option<(&'static str, i32, u8)> {
     let s = bs.short_name();
     match s {
         "torch" | "wall_torch" => Some(("255 202 125", 130, 0)),
@@ -3315,7 +3316,19 @@ where
     )
 }
 
-fn compute_reachable_voxels(
+pub(crate) fn palette_occluders(grid: &VoxelGrid, models: &[ResolvedBlockModel]) -> Vec<bool> {
+    grid
+        .palette
+        .iter()
+        .enumerate()
+        .map(|(pid, bs)| {
+            is_full_opaque_occluder(bs)
+                && models.get(pid).map(model_has_full_cube).unwrap_or(false)
+        })
+        .collect()
+}
+
+pub(crate) fn compute_reachable_voxels(
     grid: &VoxelGrid,
     palette_occluder: &[bool],
     features: &ExtractedFeatures,
@@ -3486,15 +3499,7 @@ where
         }
     }
 
-    let palette_occluder: Vec<bool> = grid
-        .palette
-        .iter()
-        .enumerate()
-        .map(|(pid, bs)| {
-            is_full_opaque_occluder(bs)
-                && models.get(pid).map(model_has_full_cube).unwrap_or(false)
-        })
-        .collect();
+    let palette_occluder = palette_occluders(grid, models);
     let shade: Vec<bool> = grid.palette.iter().enumerate()
         .map(|(pid, bs)| features.ambient_occlusion && palette_occluder[pid] && block_light_spec(bs).is_none())
         .collect();
@@ -3536,10 +3541,15 @@ where
             }
         }
     }
-    let reachable_bits = if mesh_opts.remove_sealed_cavities {
-        compute_reachable_voxels(grid, &palette_occluder, features)
+    // The structural pass may have already flooded this same, unmodified grid.
+    let computed;
+    let reachable_bits: &[u64] = if !mesh_opts.remove_sealed_cavities {
+        &[]
+    } else if features.reachable_bits.is_empty() {
+        computed = compute_reachable_voxels(grid, &palette_occluder, features);
+        &computed
     } else {
-        Vec::new()
+        &features.reachable_bits
     };
     let has_reachable_bits = !reachable_bits.is_empty();
     // Store only boundary rectangles, shared by every instance of a palette entry.

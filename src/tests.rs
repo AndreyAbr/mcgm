@@ -3760,6 +3760,20 @@ mod suite {
     }
 
     #[test]
+    fn terrain_uses_portal_flow_independently_of_auto_fast_lighting() {
+        use crate::compiler::{CompilePasses, should_use_fast_vvis_for_tool};
+        let passes = CompilePasses::new(false, true, true);
+        assert!(passes.fast_vrad);
+        for pp in [false, true] {
+            assert!(!should_use_fast_vvis_for_tool(passes.fast_vvis, Some((64, 256)), pp));
+            assert!(should_use_fast_vvis_for_tool(passes.fast_vvis, Some((5000, 20000)), pp));
+        }
+        assert!(CompilePasses::new(true, false, true).fast_vvis);
+        assert!(CompilePasses::new(false, true, false).fast_vvis);
+        assert!(!CompilePasses::new(false, false, true).fast_vrad);
+    }
+
+    #[test]
     fn test_vvis_prt_auto_fast_guard() {
         use crate::compiler::{
             parse_prt_portal_counts, should_use_fast_vvis, VVIS_AUTO_FAST_MAX_CLUSTERS,
@@ -4413,6 +4427,7 @@ mod suite {
             buttons: Vec::new(),
             spawn_points_mc: Vec::new(),
             skip_mesh_bits: Vec::new(),
+            reachable_bits: Vec::new(),
         };
         let models = [ResolvedBlockModel::Empty, model];
         let (_, requests) = crate::mesher::extract_features_and_requests(
@@ -5519,6 +5534,7 @@ mod suite {
             buttons: Vec::new(),
             spawn_points_mc: Vec::new(),
             skip_mesh_bits: Vec::new(),
+            reachable_bits: Vec::new(),
         };
         let chunks = stream_world_chunks_with_animated(
             &grid,
@@ -6691,6 +6707,7 @@ mod suite {
             brightness: 1.4,
             scale: 24.0,
             chunk_size: 64,
+            terrain_mode: crate::terrain::TerrainMode::Models,
             spawn: crate::spawn::SpawnConfig {
                 mode: crate::spawn::SpawnMode::MapPick,
                 custom_mc: Some([1.5, 65.0, 3.5]),
@@ -6712,10 +6729,12 @@ mod suite {
         let opts = resolve(&[
             "--strict", "--full-height", "--world", "another-world", "--dimension", "overworld",
             "--output-dir", "result", "--lighting-style", "bright", "--preset", "preview",
+            "--terrain-mode", "brushes",
             "--no-resource-packs", "--no-mc-physics", "--brightness", "1", "--spawn-yaw", "180",
         ]);
         assert!(!opts.import_to_gmod && !opts.mc_physics);
         assert!(opts.strict && opts.full_height);
+        assert_eq!(opts.terrain_mode, crate::terrain::TerrainMode::Brushes);
         assert!(opts.fast_vrad && !opts.hq_light && opts.reuse_cache);
         assert_eq!(opts.world_dir, std::path::Path::new("another-world"));
         assert_eq!(opts.output_dir, std::path::Path::new("result"));
@@ -8368,6 +8387,7 @@ mod suite {
             "custom_mc",
             2048,
             "batch_map",
+            &[],
         )
         .unwrap();
         assert_eq!(rcols.len(), 2, "4 chunks in same 4x4 cell must batch Wood & Metal into 2 models");

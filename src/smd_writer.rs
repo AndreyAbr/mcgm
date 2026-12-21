@@ -725,6 +725,7 @@ pub fn emit_regional_collision_artifacts(
     category: &str,
     max_convex_pieces: usize,
     export_name: &str,
+    terrain: &[crate::terrain::TerrainBrush],
 ) -> Result<Vec<CompiledChunkArtifact>, String> {
     if deferred.is_empty() || max_convex_pieces == 0 {
         return Ok(Vec::new());
@@ -841,6 +842,7 @@ pub fn emit_regional_collision_artifacts(
                 (bmin[1] + bmax[1]) * 0.5,
                 (bmin[2] + bmax[2]) * 0.5,
             ]);
+            let origin = crate::terrain::open_origin(origin, terrain);
             let col_stem = format!("{}_{}_{}_{}_{}", ref_prefix, rx_tag, rz_tag, surf, batch_idx);
             let col_phys_name = format!("{}_phys.smd", col_stem);
             let col_phys_path = out_dir.join(&col_phys_name);

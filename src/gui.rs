@@ -3264,6 +3264,7 @@ fn validate_and_build_options(lang: UiLang, config_path: Option<PathBuf>, analyz
         block_filter: v27.block_filter,
         spawn: v27.spawn,
         optimization_profile: v27.optimization_profile,
+        terrain_mode: v27.terrain_mode,
         water_mode: v27.water_mode,
         vertical_chunk_size: v27.vertical_chunk_size,
         seal_cut_boundaries: v27.seal_cut_boundaries,
@@ -5643,6 +5644,7 @@ fn build_project_from_gui() -> crate::project::McgmProject {
         block_filter: v27.block_filter,
         spawn: v27.spawn,
         optimization_profile: v27.optimization_profile,
+        terrain_mode: v27.terrain_mode,
         water_mode: v27.water_mode,
         vertical_chunk_size: v27.vertical_chunk_size,
         seal_cut_boundaries: v27.seal_cut_boundaries,
@@ -5706,6 +5708,7 @@ fn apply_project_to_gui(proj: &crate::project::McgmProject, path: Option<PathBuf
             st.v27.max_workers_override = proj.max_workers;
             st.v27.max_convex_override = proj.max_convex;
             st.v27.optimization_profile = proj.optimization_profile.clone();
+            st.v27.terrain_mode = proj.terrain_mode;
             st.v27.water_mode = proj.water_mode.clone();
             st.v27.vertical_chunk_size = proj.vertical_chunk_size;
             st.v27.seal_cut_boundaries = proj.seal_cut_boundaries;
