@@ -1,6 +1,6 @@
 pub use crate::anvil::parse_region_filename;
 use crate::anvil::{
-    is_nether_dimension, read_level_player_and_world_spawn, resolve_dimension_region_dir,
+    read_level_player_and_world_spawn, resolve_dimension_region_dir, vanilla_dimension_id,
     visit_region_payloads, WorldCoords,
 };
 use serde::Deserialize;
@@ -208,7 +208,7 @@ pub fn scan_world_map_meta(world_dir: &Path, dimension: &str) -> Result<WorldMap
         existing_regions,
         player_pos,
         world_spawn,
-        is_nether: is_nether_dimension(dimension),
+        is_nether: vanilla_dimension_id(dimension) == Some("minecraft:the_nether"),
     })
 }
 

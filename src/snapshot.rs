@@ -186,13 +186,21 @@ pub fn snapshot_tex_ref(tex_id: &str) -> String {
 }
 
 pub fn normalize_snapshot_dimension(dim: &str) -> &'static str {
-    let d = dim.trim().to_ascii_lowercase();
-    match d.as_str() {
-        "overworld" | "minecraft:overworld" => "minecraft:overworld",
-        "nether" | "the_nether" | "minecraft:the_nether" => "minecraft:the_nether",
-        "end" | "the_end" | "minecraft:the_end" => "minecraft:the_end",
-        _ => "custom",
+    crate::anvil::vanilla_dimension_id(dim).unwrap_or("custom")
+}
+
+#[test]
+fn dimension_aliases_match_their_snapshot_and_skylight_settings() {
+    for (aliases, expected) in [
+        (["DIM-1", "dim_nether", "-1"], "minecraft:the_nether"),
+        (["DIM1", "dim_end", "1"], "minecraft:the_end"),
+        (["DIM0", "dim_overworld", "0"], "minecraft:overworld"),
+    ] {
+        for alias in aliases {
+            assert_eq!(normalize_snapshot_dimension(alias), expected);
+        }
     }
+    assert_eq!(normalize_snapshot_dimension("my_mod:nether"), "custom");
 }
 
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 64 * 1024 * 1024;

@@ -2191,11 +2191,20 @@ pub(crate) fn visit_region_payloads<T: Send>(
     Some(())
 }
 
-pub(crate) fn is_nether_dimension(dimension: &str) -> bool {
-    matches!(
-        dimension.trim().to_ascii_lowercase().as_str(),
-        "nether" | "the_nether" | "dim-1" | "dim_nether" | "minecraft:the_nether" | "-1"
-    )
+/// Keep region lookup, snapshot matching and sky lighting in sync for dimension aliases.
+pub(crate) fn vanilla_dimension_id(dimension: &str) -> Option<&'static str> {
+    match dimension.trim().to_ascii_lowercase().as_str() {
+        "" | "overworld" | "minecraft:overworld" | "0" | "dim0" | "dim_overworld" => {
+            Some("minecraft:overworld")
+        }
+        "nether" | "the_nether" | "dim-1" | "dim_nether" | "minecraft:the_nether" | "-1" => {
+            Some("minecraft:the_nether")
+        }
+        "end" | "the_end" | "dim1" | "dim_end" | "minecraft:the_end" | "1" => {
+            Some("minecraft:the_end")
+        }
+        _ => None,
+    }
 }
 
 pub fn resolve_dimension_region_dir(world_dir: &Path, dimension: &str) -> Result<PathBuf, String> {
@@ -2222,14 +2231,8 @@ pub fn resolve_dimension_region_dir(world_dir: &Path, dimension: &str) -> Result
         .and_then(|s| s.to_str())
         .or_else(|| resolved_wp.file_name().and_then(|s| s.to_str()));
 
-    let dim_l = dimension.trim().to_lowercase();
-    if dim_l.is_empty()
-        || dim_l == "overworld"
-        || dim_l == "minecraft:overworld"
-        || dim_l == "0"
-        || dim_l == "dim0"
-        || dim_l == "dim_overworld"
-    {
+    let vanilla = vanilla_dimension_id(dimension);
+    if vanilla == Some("minecraft:overworld") {
         let candidates = [
             world_dir.join("region"),
             world_dir
@@ -2249,7 +2252,7 @@ pub fn resolve_dimension_region_dir(world_dir: &Path, dimension: &str) -> Result
         ));
     }
 
-    if is_nether_dimension(&dim_l) {
+    if vanilla == Some("minecraft:the_nether") {
         let mut candidates = vec![
             world_dir.join("DIM-1").join("region"),
             world_dir
@@ -2278,13 +2281,7 @@ pub fn resolve_dimension_region_dir(world_dir: &Path, dimension: &str) -> Result
         ));
     }
 
-    if dim_l == "end"
-        || dim_l == "the_end"
-        || dim_l == "dim1"
-        || dim_l == "dim_end"
-        || dim_l == "minecraft:the_end"
-        || dim_l == "1"
-    {
+    if vanilla == Some("minecraft:the_end") {
         let mut candidates = vec![
             world_dir.join("DIM1").join("region"),
             world_dir
@@ -2313,6 +2310,7 @@ pub fn resolve_dimension_region_dir(world_dir: &Path, dimension: &str) -> Result
         ));
     }
 
+    let dim_l = dimension.trim().to_lowercase();
     if let Some((ns, path)) = dim_l.split_once(':') {
         if !ns.is_empty()
             && !path.is_empty()

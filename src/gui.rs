@@ -1736,20 +1736,11 @@ fn create_control(
 }
 
 pub fn normalize_dimension_id(dim: &str) -> String {
-    let trimmed = dim.trim();
-    if trimmed.is_empty() {
-        return "overworld".to_string();
-    }
-    let low = trimmed.to_ascii_lowercase();
-    match low.as_str() {
-        "overworld" | "minecraft:overworld" | "0" | "dim0" | "dim_overworld" => {
-            "overworld".to_string()
-        }
-        "nether" | "the_nether" | "minecraft:the_nether" | "-1" | "dim-1" | "dim_nether" => {
-            "nether".to_string()
-        }
-        "end" | "the_end" | "minecraft:the_end" | "1" | "dim1" | "dim_end" => "end".to_string(),
-        _ => low,
+    match crate::anvil::vanilla_dimension_id(dim) {
+        Some("minecraft:overworld") => "overworld".to_string(),
+        Some("minecraft:the_nether") => "nether".to_string(),
+        Some("minecraft:the_end") => "end".to_string(),
+        _ => dim.trim().to_ascii_lowercase(),
     }
 }
 
@@ -1821,22 +1812,32 @@ fn set_dim_combo_value(dim: &str, lang: UiLang) {
     }
 }
 
+const LIGHTING_STYLES: [(&str, &str); 6] = [
+    ("minecraft", "light_minecraft"),
+    ("gmod", "light_gmod"),
+    ("bright", "light_bright"),
+    ("night", "light_night"),
+    ("nether", "dim_nether"),
+    ("end", "dim_end"),
+];
+
+fn light_combo_entries(lang: UiLang) -> [&'static str; LIGHTING_STYLES.len()] {
+    LIGHTING_STYLES.map(|(_, key)| tr_text(lang, key))
+}
+
 fn light_index_from_str(style: &str) -> usize {
-    match style.trim().to_ascii_lowercase().as_str() {
-        "gmod" => 1,
-        "bright" => 2,
-        "night" => 3,
-        _ => 0,
-    }
+    let style = style.trim();
+    LIGHTING_STYLES
+        .iter()
+        .position(|(id, _)| id.eq_ignore_ascii_case(style))
+        .unwrap_or(0)
 }
 
 fn light_str_from_index(idx: isize) -> &'static str {
-    match idx {
-        1 => "gmod",
-        2 => "bright",
-        3 => "night",
-        _ => "minecraft",
-    }
+    LIGHTING_STYLES
+        .get(idx as usize)
+        .unwrap_or(&LIGHTING_STYLES[0])
+        .0
 }
 
 fn preset_index_from_str(p: &str) -> usize {
@@ -1978,16 +1979,7 @@ fn apply_language(lang: UiLang, busy: bool, status_key: &'static str, custom_sta
     }
     if let Some(&hl) = handles.controls.get(&ID_COMBO_LIGHT) {
         let cur = unsafe { SendMessageW(hl as HWND, CB_GETCURSEL, 0, 0) }.max(0) as usize;
-        repopulate_combo(
-            hl,
-            &[
-                tr_text(lang, "light_minecraft"),
-                tr_text(lang, "light_gmod"),
-                tr_text(lang, "light_bright"),
-                tr_text(lang, "light_night"),
-            ],
-            cur,
-        );
+        repopulate_combo(hl, &light_combo_entries(lang), cur);
     }
     let cur_world = get_ctrl_hwnd(ID_EDIT_WORLD)
         .map(|hw| get_ctrl_text(hw).trim().to_string())
@@ -4901,11 +4893,7 @@ pub fn run_gui_with_config(cfg: GuiLaunchConfig) -> Result<(), String> {
 
         add(&mut ctrls, "STATIC", tr_text(initial_lang, "lbl_light"), lbl_vis, 0, ID_LBL_LIGHT, eff_font);
         let h_light = add(&mut ctrls, "COMBOBOX", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | CBS_DROPDOWNLIST as u32, 0, ID_COMBO_LIGHT, eff_font);
-        for k in ["light_minecraft", "light_gmod", "light_bright", "light_night"] {
-            let wi = to_wide(tr_text(initial_lang, k));
-            SendMessageW(h_light, CB_ADDSTRING, 0, wi.as_ptr() as isize);
-        }
-        SendMessageW(h_light, CB_SETCURSEL, 0, 0);
+        repopulate_combo(h_light as isize, &light_combo_entries(initial_lang), 0);
 
         add(&mut ctrls, "STATIC", tr_text(initial_lang, "lbl_outdir"), lbl_vis, 0, ID_LBL_OUTDIR, eff_font);
         add(&mut ctrls, "EDIT", "output", edit_vis, WS_EX_CLIENTEDGE, ID_EDIT_OUTDIR, eff_font);
@@ -5674,12 +5662,17 @@ fn apply_project_to_gui(proj: &crate::project::McgmProject, path: Option<PathBuf
         }
     };
     set_s(ID_EDIT_WORLD, &proj.world_path);
+    set_dim_combo_value(&proj.dimension, current_gui_lang());
     write_gui_coords(crate::anvil::WorldCoords::from(&proj.coords));
     set_s(ID_EDIT_SCALE, &format!("{:.2}", proj.scale));
     set_s(ID_EDIT_NAME, &proj.name);
     set_s(ID_EDIT_CAT, &proj.category);
     set_s(ID_EDIT_MAP, &proj.map_name);
     set_s(ID_EDIT_OUTDIR, &proj.output_dir);
+    if let Some(h) = get_ctrl_hwnd(ID_COMBO_LIGHT) {
+        let idx = light_index_from_str(&proj.lighting_style);
+        unsafe { SendMessageW(h as HWND, CB_SETCURSEL, idx, 0); }
+    }
     for (id, v) in [
         (ID_CHK_IMPORT_GMOD, proj.import_to_gmod),
         (ID_CHK_EXPORT_VMF, proj.export_vmf),
@@ -5692,9 +5685,18 @@ fn apply_project_to_gui(proj: &crate::project::McgmProject, path: Option<PathBuf
             set_chk_state(h, v);
         }
     }
+    sync_preset_from_checkboxes_ui();
     if let Some(lock) = GUI_STATE.get() {
         if let Ok(mut st) = lock.lock() {
             st.v27.cloud_mode = proj.cloud_mode.clone();
+            st.v27.fog_mode = proj.fog_mode.clone();
+            st.v27.view_distance_blocks = proj.view_distance_blocks;
+            st.v27.cloud_smooth_fade = proj.cloud_smooth_fade;
+            st.v27.cull_hidden_faces = proj.cull_hidden_faces;
+            st.v27.optimize_grass_snow = proj.optimize_grass_snow;
+            st.v27.optimize_distant_foliage = proj.optimize_distant_foliage;
+            st.v27.foliage_distance_blocks = proj.foliage_distance_blocks;
+            st.v27.remove_sealed_cavities = proj.remove_sealed_cavities;
             st.v27.ao_strength = proj.ao_strength;
             st.v27.brightness = proj.brightness;
             st.v27.saturation = proj.saturation;
@@ -5934,4 +5936,25 @@ fn open_project_into_gui(hwnd: HWND, path: &Path, lang: UiLang) {
             unsafe { MessageBoxW(hwnd, wm.as_ptr(), wt.as_ptr(), MB_OK | MB_ICONERROR) };
         }
     }
+}
+
+#[test]
+fn lighting_styles_round_trip_across_gui_languages() {
+    let english = light_combo_entries(UiLang::En);
+    let russian = light_combo_entries(UiLang::Ru);
+    for (style, en, ru) in [
+        ("minecraft", "Day", "День"),
+        ("gmod", "Realistic", "Реалистичный"),
+        ("bright", "Bright", "Яркий"),
+        ("night", "Night", "Ночь"),
+        ("nether", "Nether", "Незер"),
+        ("end", "End", "Энд"),
+    ] {
+        let idx = light_index_from_str(style);
+        assert_eq!((english[idx], russian[idx]), (en, ru));
+        assert_eq!(light_str_from_index(idx as isize), style);
+    }
+    assert_eq!(light_index_from_str(" NIGHT "), light_index_from_str("night"));
+    assert_eq!(light_index_from_str("unknown"), 0);
+    assert_eq!(light_str_from_index(-1), "minecraft");
 }
