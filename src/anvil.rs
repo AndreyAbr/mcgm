@@ -2016,6 +2016,7 @@ pub(crate) fn decompress_chunk_payload_into(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decompress_chunk_payload(comp_type: u8, comp_slice: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     decompress_chunk_payload_into(comp_type, comp_slice, &mut out).then_some(out)
@@ -2045,55 +2046,64 @@ fn visit_region_chunks_opts(
     warnings: &mut Vec<String>,
     mut visit: impl FnMut(CompactChunk) -> bool,
 ) {
-    let Ok(mut file) = std::fs::File::open(mca_path) else {
+    let result = visit_region_payloads(
+        mca_path,
+        Some(coords),
+        warnings,
+        |nbt| parse_chunk_bytes_opts(nbt, coords, decode_biomes),
+        |gcx, gcz, mut chunk| {
+            // Trust region slot coordinates if NBT xPos/zPos were omitted.
+            if chunk.chunk_x == 0 && chunk.chunk_z == 0 {
+                chunk.chunk_x = gcx;
+                chunk.chunk_z = gcz;
+            }
+            visit(chunk)
+        },
+    );
+    if result.is_none() {
         warnings.push(format!("Unreadable region: {}", mca_path.display()));
-        return;
-    };
-    let Ok(meta) = file.metadata() else {
-        warnings.push(format!("Unreadable region: {}", mca_path.display()));
-        return;
-    };
-    let file_len = meta.len() as usize;
+    }
+}
+
+pub fn parse_region_filename(name: &str) -> Option<(i32, i32)> {
+    let rest = name.strip_prefix("r.")?.strip_suffix(".mca")?;
+    let (xs, zs) = rest.split_once('.')?;
+    Some((xs.parse().ok()?, zs.parse().ok()?))
+}
+
+/// Read in file order and decode one batch at a time. A missing selection means the whole tile.
+/// The visitor receives global chunk coordinates, including for external .mcc payloads.
+pub(crate) fn visit_region_payloads<T: Send>(
+    mca_path: &Path,
+    coords: Option<WorldCoords>,
+    warnings: &mut Vec<String>,
+    decode: impl Fn(&[u8]) -> Option<T> + Sync,
+    mut visit: impl FnMut(i32, i32, T) -> bool,
+) -> Option<()> {
+    let mut file = std::fs::File::open(mca_path).ok()?;
+    let file_len = file.metadata().ok()?.len() as usize;
     if file_len < 8192 {
-        warnings.push(format!("Unreadable region: {}", mca_path.display()));
-        return;
+        return None;
     }
-
-    // Extract region coordinates from filename r.X.Z.mca
-    let fname = mca_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let parts: Vec<&str> = fname.split('.').collect();
-    if parts.len() != 3 {
-        warnings.push(format!("Unreadable region: {}", mca_path.display()));
-        return;
-    }
-    let Ok(rx) = parts[1].parse::<i32>() else {
-        warnings.push(format!("Unreadable region: {}", mca_path.display()));
-        return;
-    };
-    let Ok(rz) = parts[2].parse::<i32>() else {
-        warnings.push(format!("Unreadable region: {}", mca_path.display()));
-        return;
-    };
-
+    let (rx, rz) = parse_region_filename(mca_path.file_name()?.to_str()?)?;
+    let base_cx = rx.checked_mul(32)?;
+    let base_cz = rz.checked_mul(32)?;
     let mut header = [0u8; 4096];
-    if file.read_exact(&mut header).is_err() {
-        warnings.push(format!("Unreadable region: {}", mca_path.display()));
-        return;
-    }
+    file.read_exact(&mut header).ok()?;
 
-    let min_cx = coords.min_x.div_euclid(16);
-    let max_cx = coords.max_x.div_euclid(16);
-    let min_cz = coords.min_z.div_euclid(16);
-    let max_cz = coords.max_z.div_euclid(16);
+    let min_cx = coords.map_or(base_cx, |c| c.min_x.div_euclid(16));
+    let max_cx = coords.map_or(base_cx + 31, |c| c.max_x.div_euclid(16));
+    let min_cz = coords.map_or(base_cz, |c| c.min_z.div_euclid(16));
+    let max_cz = coords.map_or(base_cz + 31, |c| c.max_z.div_euclid(16));
 
     let mut target_slots = Vec::new();
     for lcz in 0..32 {
-        let gcz = rz * 32 + lcz;
+        let gcz = base_cz + lcz;
         if gcz < min_cz || gcz > max_cz {
             continue;
         }
         for lcx in 0..32 {
-            let gcx = rx * 32 + lcx;
+            let gcx = base_cx + lcx;
             if gcx < min_cx || gcx > max_cx {
                 continue;
             }
@@ -2119,9 +2129,6 @@ fn visit_region_chunks_opts(
         }
     }
 
-    if target_slots.is_empty() {
-        return;
-    }
     target_slots.sort_unstable_by_key(|&(off, _, _, _)| off);
 
     for batch in target_slots.chunks(32) {
@@ -2166,31 +2173,29 @@ fn visit_region_chunks_opts(
                     } else {
                         decompress_chunk_payload_into(comp_type, &buf[1..], debuf)
                     };
-                    let cc = if ok {
-                        parse_chunk_bytes_opts(debuf, coords, decode_biomes).map(|mut cc| {
-                            // Trust region slot coordinates if NBT xPos/zPos were omitted
-                            if cc.chunk_x == 0 && cc.chunk_z == 0 && (gcx != 0 || gcz != 0) {
-                                cc.chunk_x = gcx;
-                                cc.chunk_z = gcz;
-                            }
-                            cc
-                        })
-                    } else {
-                        None
-                    };
-                    (gcx, gcz, cc)
+                    (gcx, gcz, if ok { decode(debuf) } else { None })
                 },
             )
             .collect();
         for (x, z, chunk) in results {
             match chunk {
                 Some(chunk) => {
-                    if !visit(chunk) { return; }
+                    if !visit(x, z, chunk) {
+                        return Some(());
+                    }
                 }
                 None => warnings.push(format!("Cannot decode chunk ({x}, {z})")),
             }
         }
     }
+    Some(())
+}
+
+pub(crate) fn is_nether_dimension(dimension: &str) -> bool {
+    matches!(
+        dimension.trim().to_ascii_lowercase().as_str(),
+        "nether" | "the_nether" | "dim-1" | "dim_nether" | "minecraft:the_nether" | "-1"
+    )
 }
 
 pub fn resolve_dimension_region_dir(world_dir: &Path, dimension: &str) -> Result<PathBuf, String> {
@@ -2244,13 +2249,7 @@ pub fn resolve_dimension_region_dir(world_dir: &Path, dimension: &str) -> Result
         ));
     }
 
-    if dim_l == "nether"
-        || dim_l == "the_nether"
-        || dim_l == "dim-1"
-        || dim_l == "dim_nether"
-        || dim_l == "minecraft:the_nether"
-        || dim_l == "-1"
-    {
+    if is_nether_dimension(&dim_l) {
         let mut candidates = vec![
             world_dir.join("DIM-1").join("region"),
             world_dir

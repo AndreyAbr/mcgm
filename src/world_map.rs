@@ -1,12 +1,10 @@
+pub use crate::anvil::parse_region_filename;
 use crate::anvil::{
-    decompress_chunk_payload, read_level_player_and_world_spawn, resolve_dimension_region_dir,
-    WorldCoords,
+    is_nether_dimension, read_level_player_and_world_spawn, resolve_dimension_region_dir,
+    visit_region_payloads, WorldCoords,
 };
-use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -121,9 +119,10 @@ impl MapViewport {
         let (w0x, w0z) = self.screen_to_world(0.0, 0.0, view_w, view_h);
         let (w1x, w1z) = self.screen_to_world(view_w as f64, view_h as f64, view_w, view_h);
         let min_rx = (w0x.floor() as i32).div_euclid(REGION_BLOCKS);
-        let max_rx = (w1x.ceil() as i32).div_euclid(REGION_BLOCKS);
+        // The right and bottom edges are exclusive, even at negative region boundaries.
+        let max_rx = (w1x.ceil() as i32).saturating_sub(1).div_euclid(REGION_BLOCKS);
         let min_rz = (w0z.floor() as i32).div_euclid(REGION_BLOCKS);
-        let max_rz = (w1z.ceil() as i32).div_euclid(REGION_BLOCKS);
+        let max_rz = (w1z.ceil() as i32).saturating_sub(1).div_euclid(REGION_BLOCKS);
         (min_rx, min_rz, max_rx, max_rz)
     }
 
@@ -202,11 +201,6 @@ pub fn scan_world_map_meta(world_dir: &Path, dimension: &str) -> Result<WorldMap
         }
     }
     let (player_pos, world_spawn) = read_level_player_and_world_spawn(world_dir);
-    let dim_lower = dimension.trim().to_ascii_lowercase();
-    let is_nether = dim_lower == "nether"
-        || dim_lower == "the_nether"
-        || dim_lower == "minecraft:the_nether"
-        || dim_lower == "dim-1";
 
     Ok(WorldMapMeta {
         dimension: dimension.to_string(),
@@ -214,16 +208,8 @@ pub fn scan_world_map_meta(world_dir: &Path, dimension: &str) -> Result<WorldMap
         existing_regions,
         player_pos,
         world_spawn,
-        is_nether,
+        is_nether: is_nether_dimension(dimension),
     })
-}
-
-pub fn parse_region_filename(name: &str) -> Option<(i32, i32)> {
-    let rest = name.strip_prefix("r.")?.strip_suffix(".mca")?;
-    let (xs, zs) = rest.split_once('.')?;
-    let rx = xs.parse::<i32>().ok()?;
-    let rz = zs.parse::<i32>().ok()?;
-    Some((rx, rz))
 }
 
 #[derive(Deserialize)]
@@ -261,9 +247,21 @@ struct MapBlockStates {
 }
 
 #[derive(Deserialize)]
-struct MapPaletteEntry {
-    #[serde(rename = "Name")]
-    name: String,
+#[serde(untagged)]
+enum MapPaletteEntry {
+    Compound {
+        #[serde(rename = "Name", alias = "id", alias = "")]
+        name: String,
+    },
+    Plain(String),
+}
+
+impl MapPaletteEntry {
+    fn name(&self) -> &str {
+        match self {
+            Self::Compound { name } | Self::Plain(name) => name,
+        }
+    }
 }
 
 fn is_map_transparent_air(name: &str) -> bool {
@@ -409,9 +407,9 @@ fn decode_chunk_top_surface(
             continue;
         }
         if palette.len() == 1 {
-            if !is_map_transparent_air(&palette[0].name) {
+            if !is_map_transparent_air(palette[0].name()) {
                 let top_y = (sec_base_y + 15).min(max_allowed_y) as i16;
-                let rgb = block_surface_rgb(&palette[0].name);
+                let rgb = block_surface_rgb(palette[0].name());
                 for i in 0..256 {
                     if !filled[i] {
                         cols[i] = (rgb, top_y);
@@ -436,7 +434,7 @@ fn decode_chunk_top_surface(
         let is_padded = data.len() == 4096usize.div_ceil(per_long);
         let pal_lut: Vec<(bool, [u8; 3])> = palette
             .iter()
-            .map(|e| (is_map_transparent_air(&e.name), block_surface_rgb(&e.name)))
+            .map(|e| (is_map_transparent_air(e.name()), block_surface_rgb(e.name())))
             .collect();
 
         let top_ly = max_allowed_y.saturating_sub(sec_base_y).clamp(0, 15) as usize;
@@ -490,71 +488,28 @@ fn decode_chunk_top_surface(
 
 /// Renders one `r.<rx>.<rz>.mca` region file read-only into a `512x512` BGRA surface tile.
 pub fn render_region_tile(region_path: &Path, is_nether: bool) -> Option<RegionMapTile> {
-    let mut file = File::open(region_path).ok()?;
-    let mut header = [0u8; 4096];
-    file.read_exact(&mut header).ok()?;
-
-    let mut chunk_jobs: Vec<(usize, usize, u64, usize)> = Vec::new();
-    for cz in 0..32usize {
-        for cx in 0..32usize {
-            let off = (cz * 32 + cx) * 4;
-            let sector = ((header[off] as u32) << 16)
-                | ((header[off + 1] as u32) << 8)
-                | (header[off + 2] as u32);
-            let count = header[off + 3] as usize;
-            if sector >= 2 && count > 0 {
-                chunk_jobs.push((cx, cz, (sector as u64) * 4096, count * 4096));
-            }
-        }
-    }
-
-    // Read compressed chunk slices sequentially (fast I/O), then decompress & decode in parallel
-    let mut raw_chunks: Vec<(usize, usize, u8, Vec<u8>)> = Vec::with_capacity(chunk_jobs.len());
-    for (cx, cz, byte_off, max_bytes) in chunk_jobs {
-        if file.seek(SeekFrom::Start(byte_off)).is_err() {
-            continue;
-        }
-        let mut len_hdr = [0u8; 5];
-        if file.read_exact(&mut len_hdr).is_err() {
-            continue;
-        }
-        let len = u32::from_be_bytes([len_hdr[0], len_hdr[1], len_hdr[2], len_hdr[3]]) as usize;
-        let comp_type = len_hdr[4];
-        if len <= 1 || len > max_bytes || len > 8 * 1024 * 1024 {
-            continue;
-        }
-        let mut buf = vec![0u8; len - 1];
-        if file.read_exact(&mut buf).is_err() {
-            continue;
-        }
-        raw_chunks.push((cx, cz, comp_type, buf));
-    }
-
-    type DecodedChunkCols = (usize, usize, [([u8; 3], i16); 256]);
-    let decoded: Vec<DecodedChunkCols> = raw_chunks
-        .into_par_iter()
-        .filter_map(|(cx, cz, comp_type, buf)| {
-            let nbt = decompress_chunk_payload(comp_type, &buf)?;
-            let cols = decode_chunk_top_surface(&nbt, is_nether)?;
-            Some((cx, cz, cols))
-        })
-        .collect();
-
     let mut rgb_grid = vec![[22u8, 25u8, 31u8]; 512 * 512];
     let mut height_grid = vec![i16::MIN; 512 * 512];
-    let chunk_count = decoded.len();
-
-    for (cx, cz, cols) in decoded {
-        for lz in 0..16usize {
-            let pz = cz * 16 + lz;
-            for lx in 0..16usize {
-                let px = cx * 16 + lx;
-                let (rgb, h) = cols[lz * 16 + lx];
-                rgb_grid[pz * 512 + px] = rgb;
-                height_grid[pz * 512 + px] = h;
+    let mut chunk_count = 0;
+    visit_region_payloads(
+        region_path,
+        None,
+        &mut Vec::new(),
+        |nbt| decode_chunk_top_surface(nbt, is_nether),
+        |cx, cz, cols| {
+            chunk_count += 1;
+            let x0 = cx.rem_euclid(32) as usize * 16;
+            let z0 = cz.rem_euclid(32) as usize * 16;
+            for (lz, row) in cols.chunks(16).enumerate() {
+                let start = (z0 + lz) * 512 + x0;
+                for (lx, &(rgb, h)) in row.iter().enumerate() {
+                    rgb_grid[start + lx] = rgb;
+                    height_grid[start + lx] = h;
+                }
             }
-        }
-    }
+            true
+        },
+    )?;
 
     // Apply subtle north-west topographic height shading and write BGRA pixels
     let mut pixels_bgra = vec![0u8; 512 * 512 * 4];
@@ -766,6 +721,86 @@ impl WorldMapEngine {
             .map(|c| c.map.values().map(|t| t.chunk_count).sum())
             .unwrap_or(0)
     }
+}
+
+#[test]
+fn visible_bounds_exclude_regions_past_the_last_pixel() {
+    let mut view = MapViewport {
+        center_x: 256.0,
+        center_z: -256.0,
+        ..Default::default()
+    };
+    assert_eq!(view.visible_region_bounds(512, 512), (0, -1, 0, -1));
+    view.center_x -= 0.25;
+    view.center_z += 0.25;
+    assert_eq!(view.visible_region_bounds(512, 512), (-1, -1, 0, 0));
+}
+
+#[test]
+fn nether_aliases_apply_the_preview_height_limit() {
+    let world = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(world.path().join("DIM-1/region")).unwrap();
+    for alias in ["-1", "DIM_NETHER", "minecraft:the_nether"] {
+        assert!(scan_world_map_meta(world.path(), alias).unwrap().is_nether);
+    }
+}
+
+#[test]
+fn preview_reads_string_and_compound_palettes_in_one_chunk() {
+    let mut words = vec![0_i64; 256];
+    words[240] = 0x21; // First two blocks at local Y = 15.
+    let chunk = fastnbt::nbt!({
+        "sections": [
+            {"Y": 3_i8, "block_states": {"palette": ["minecraft:stone"]}},
+            {"Y": 4_i8, "block_states": {
+                "palette": [
+                    {"": "minecraft:air"},
+                    {"id": "minecraft:oak_leaves", "properties": {"distance": "1"}},
+                    {"Name": "minecraft:grass_block"}
+                ],
+                "data": fastnbt::LongArray::new(words)
+            }}
+        ]
+    });
+    let cols = decode_chunk_top_surface(&fastnbt::to_bytes(&chunk).unwrap(), false).unwrap();
+    assert_eq!(cols[0], (block_surface_rgb("minecraft:oak_leaves"), 79));
+    assert_eq!(cols[1], (block_surface_rgb("minecraft:grass_block"), 79));
+    assert_eq!(cols[2], (block_surface_rgb("minecraft:stone"), 63));
+}
+
+#[test]
+fn preview_reads_external_chunks_across_batches_in_negative_regions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.-1.2.mca");
+    let nbt = fastnbt::to_bytes(&fastnbt::nbt!({
+        "sections": [{"Y": 4_i8, "block_states": {"palette": ["minecraft:grass_block"]}}]
+    })).unwrap();
+    let mut mca = vec![0; 35 * 4096];
+    for slot in 0..33 {
+        let sector = slot + 2;
+        mca[slot * 4..slot * 4 + 4].copy_from_slice(&[0, 0, sector as u8, 1]);
+        let offset = sector * 4096;
+        if slot < 31 {
+            let len = (nbt.len() + 1) as u32;
+            mca[offset..offset + 4].copy_from_slice(&len.to_be_bytes());
+            mca[offset + 4] = 3;
+            mca[offset + 5..offset + 5 + nbt.len()].copy_from_slice(&nbt);
+        } else {
+            mca[offset..offset + 5].copy_from_slice(&[0, 0, 0, 1, 0x83]);
+        }
+    }
+    std::fs::write(&path, mca).unwrap();
+    // Slot 31 is missing. Slot 32 starts the next row and the next batch.
+    std::fs::write(dir.path().join("c.-32.65.mcc"), nbt).unwrap();
+    let tile = render_region_tile(&path, false).unwrap();
+    let pixel = |x: usize, z: usize| {
+        let offset = (z * 512 + x) * 4;
+        &tile.pixels_bgra[offset..offset + 4]
+    };
+    assert_eq!(tile.chunk_count, 32);
+    assert_eq!(pixel(0, 0), [72, 166, 102, 255]);
+    assert_eq!(pixel(496, 0), [31, 25, 22, 255]);
+    assert_eq!(pixel(0, 16), pixel(0, 0));
 }
 
 #[test]
