@@ -184,6 +184,17 @@ impl Default for PipelineOptions {
     }
 }
 
+impl PipelineOptions {
+    fn effective_coords(&self) -> WorldCoords {
+        let mut coords = self.coords.normalized();
+        if self.full_height {
+            coords.min_y = -64;
+            coords.max_y = 319;
+        }
+        coords
+    }
+}
+
 pub fn resolve_optimization_profile(
     opts: &PipelineOptions,
     coords: WorldCoords,
@@ -846,12 +857,7 @@ pub fn run_export_pipeline(
     } else {
         tools.scale_factor
     };
-    let mut effective_coords = opts.coords.normalized();
-    if opts.full_height {
-        effective_coords.min_y = -64;
-        effective_coords.max_y = 319;
-    }
-    let norm_coords = effective_coords;
+    let norm_coords = opts.effective_coords();
     let (eff_water_mode, eff_vert_chunk, eff_foliage_quality, eff_seal_cut) =
         resolve_optimization_profile(&opts, norm_coords);
     let eff_chunk_size = resolve_adaptive_chunk_size(
@@ -2807,12 +2813,7 @@ fn main() {
         std::process::exit(code);
     }
     if opts.multi_map {
-        let mut base_coords = opts.coords.normalized();
-        if opts.full_height {
-            base_coords.min_y = -64;
-            base_coords.max_y = 319;
-        }
-        let tiles = compute_multi_map_tiles(base_coords, opts.scale, opts.tile_size);
+        let tiles = compute_multi_map_tiles(opts.effective_coords(), opts.scale, opts.tile_size);
         println!(
             "[Multi-Map] Exporting {} linked map tiles (scale {:.2}, tile_size={})",
             tiles.len(),

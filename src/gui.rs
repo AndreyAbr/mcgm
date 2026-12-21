@@ -3097,10 +3097,11 @@ fn validate_and_build_options(lang: UiLang, config_path: Option<PathBuf>, analyz
     let dim_idx = get_ctrl_hwnd(ID_COMBO_DIM)
         .map(|h| unsafe { SendMessageW(h as HWND, CB_GETCURSEL, 0, 0) })
         .unwrap_or(0);
-    let custom_dim = GUI_STATE
+    let (custom_dim, full_height) = GUI_STATE
         .get()
         .and_then(|l| l.lock().ok())
-        .and_then(|st| st.custom_dimension.clone());
+        .map(|st| (st.custom_dimension.clone(), st.v27.full_height))
+        .unwrap_or_default();
     let selection = PipelineOptions {
         world_dir: PathBuf::from(&world_s),
         coords: crate::anvil::WorldCoords {
@@ -3114,6 +3115,7 @@ fn validate_and_build_options(lang: UiLang, config_path: Option<PathBuf>, analyz
         .normalized(),
         dimension: dim_str_from_index(dim_idx, custom_dim.as_deref()),
         scale,
+        full_height,
         ..Default::default()
     };
     if analyze {
@@ -3274,7 +3276,6 @@ fn validate_and_build_options(lang: UiLang, config_path: Option<PathBuf>, analyz
         vertical_chunk_size: v27.vertical_chunk_size,
         seal_cut_boundaries: v27.seal_cut_boundaries,
         foliage_quality: v27.foliage_quality,
-        full_height: v27.full_height,
         multi_map: v27.multi_map,
         tile_size: v27.tile_size,
         ..selection

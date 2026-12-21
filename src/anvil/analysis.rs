@@ -88,7 +88,8 @@ impl Report {
 }
 
 pub fn analyze(opts: &PipelineOptions) -> Result<Report, String> {
-    let plan = plan_region(&opts.world_dir, &opts.dimension, opts.coords, opts.scale)?;
+    let requested = opts.effective_coords();
+    let plan = plan_region(&opts.world_dir, &opts.dimension, requested, opts.scale)?;
     let c = plan.coords;
     let cells =
         |lo: i32, hi: i32, step: i32| (hi.div_euclid(step) - lo.div_euclid(step) + 1) as u64;
@@ -98,7 +99,7 @@ pub fn analyze(opts: &PipelineOptions) -> Result<Report, String> {
         min: [c.min_x, c.min_y, c.min_z],
         max: [c.max_x, c.max_y, c.max_z],
         size: [c.size_x(), c.size_y(), c.size_z()],
-        clamped: c != opts.coords.normalized(),
+        clamped: c != requested,
         grid_bytes: (plan.total_voxels as u64 + biomes) * 2,
         chunks_requested: (cells(c.min_x, c.max_x, 16) * cells(c.min_z, c.max_z, 16)) as usize,
         chunks_read: 0,
@@ -202,6 +203,15 @@ mod tests {
         assert!(empty.issues.is_empty());
         assert_eq!(empty.exit_code(false), 1);
 
+        opts.full_height = true;
+        let full = analyze(&opts).unwrap();
+        assert_eq!(full.min, [-1, -64, -1]);
+        assert_eq!(full.max, [0, 319, 0]);
+        assert_eq!(full.size, [2, 384, 2]);
+        assert_eq!(full.grid_bytes, (2 * 384 * 2 + 2 * 96 * 2) * 2);
+        assert!(!full.clamped);
+
+        opts.full_height = false;
         opts.coords.min_x = -400;
         opts.coords.max_x = 400;
         let clipped = analyze(&opts).unwrap();
