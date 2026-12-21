@@ -2328,7 +2328,7 @@ pub fn build_gui_launch_config(args: &CliArgs, matches: &clap::ArgMatches) -> Gu
     } else {
         None
     };
-    let hq_opt = if is_cli_explicit(matches, "hq_light") || args.preset.as_deref() == Some("hq") {
+    let hq_opt = if is_cli_explicit(matches, "hq_light") || args.preset.is_some() {
         Some(args.effective_hq_light())
     } else {
         None
@@ -2585,45 +2585,48 @@ fn main() {
         return;
     }
 
-    let coords = if args.project.is_some() && args.coords.is_empty() {
-        WorldCoords {
-            min_x: 0,
-            min_y: 0,
-            min_z: 0,
-            max_x: 0,
-            max_y: 0,
-            max_z: 0,
+    let opts = cli_pipeline_options(&args, &matches).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2);
+    });
+
+    run_cli_export(&args, opts);
+}
+
+fn cli_pipeline_options(args: &CliArgs, matches: &clap::ArgMatches) -> Result<PipelineOptions, String> {
+    let mut opts = if let Some(path) = &args.project {
+        let (proj, warnings) = project::McgmProject::load_from_file(path)?;
+        for warning in warnings {
+            eprintln!("[Project] Warning: {warning}");
         }
+        proj.to_pipeline_options(path.parent())
     } else {
-        match args.parsed_coords() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Error parsing --coords: {}", e);
-                std::process::exit(2);
-            }
-        }
+        // A zero chunk size enables adaptive sizing for standalone CLI exports.
+        PipelineOptions { chunk_size: 0, ..Default::default() }
     };
+    if args.project.is_none() || !args.coords.is_empty() {
+        opts.coords = args.parsed_coords().map_err(|e| format!("parsing --coords: {e}"))?;
+    }
 
     let config_cand = resolve_config_path(args.config.as_deref());
-    let tools = load_tool_paths(config_cand.as_deref());
+    let tools = std::cell::LazyCell::new(|| load_tool_paths(config_cand.as_deref()));
 
-    let world_dir = if let Some(ref inst_query) = args.instance {
+    opts.world_dir = if let Some(ref inst_query) = args.instance {
         let all = instances::discover_all_instances(config_cand.as_deref(), &[]);
         let Some(inst) = instances::find_instance_by_query(&all, inst_query) else {
             let avail: Vec<String> = all
                 .iter()
                 .map(|i| format!("{} ({})", i.name, i.launcher.short_label()))
                 .collect();
-            eprintln!(
-                "Error: instance '{}' not found. Available instances: {}",
+            return Err(format!(
+                "instance '{}' not found. Available instances: {}",
                 inst_query,
                 if avail.is_empty() {
                     "<none>".to_string()
                 } else {
                     avail.join(", ")
                 }
-            );
-            std::process::exit(2);
+            ));
         };
         if let Some(resolved) = instances::resolve_world_in_instance(inst, args.world.as_deref()) {
             eprintln!(
@@ -2633,30 +2636,113 @@ fn main() {
             );
             resolved
         } else {
-            eprintln!(
-                "Error: no matching world found in instance '{}' (saves: {}).",
+            return Err(format!(
+                "no matching world found in instance '{}' (saves: {}).",
                 inst.name,
                 inst.saves_dir.display()
-            );
-            std::process::exit(2);
+            ));
         }
     } else if let Some(w) = args.world.clone() {
         w
     } else if args.project.is_some() {
-        PathBuf::new()
+        opts.world_dir
     } else if let Some(auto_w) = auto_select_world(&tools) {
         eprintln!("[Pipeline] Auto-selected Minecraft world: {}", auto_w.display());
         auto_w
     } else {
-        eprintln!("Error: --world is required in CLI mode (and no default world was found).");
-        std::process::exit(2);
+        return Err("--world is required in CLI mode (and no default world was found).".into());
     };
 
-    let eff_mc_physics = !args.no_mc_physics;
+    let explicit = |id| is_cli_explicit(matches, id);
+    if args.project.is_none() || args.name.is_some() {
+        opts.name = args.effective_name_for_world(Some(&opts.world_dir));
+    }
+    if args.project.is_none() || args.map.is_some() {
+        opts.map_name = args.effective_map_for_world(Some(&opts.world_dir));
+    }
+    if explicit("category") {
+        opts.category = args.effective_category();
+    }
+    if args.project.is_none() && args.scale.is_none() {
+        opts.scale = tools.scale_factor;
+    }
+    opts.scale = args.effective_scale(opts.scale);
+    opts.config_path = args.config.clone();
+    opts.debug_log = args.debug_log.clone();
+    opts.strict = args.strict;
+    opts.max_workers = args.max_workers.unwrap_or(opts.max_workers);
+    opts.max_convex = args.max_convex.unwrap_or(opts.max_convex);
+    if let Some(snapshot) = &args.mod_snapshot {
+        opts.mod_snapshot = Some(snapshot.clone());
+    }
+    if let Some(packs) = args.pack_selection() {
+        opts.resource_packs = Some(packs);
+    }
+    if args.no_import_to_gmod || explicit("import_to_gmod") {
+        opts.import_to_gmod = args.effective_import_to_gmod();
+    }
+    if args.mc_physics || args.no_mc_physics {
+        opts.mc_physics = !args.no_mc_physics;
+    }
+    if args.vmf_brushes || explicit("collision_mode") {
+        opts.force_vmf_brushes = args.effective_vmf_brushes();
+    }
+    if args.hq_light || args.preset.is_some() {
+        opts.hq_light = args.effective_hq_light();
+    }
+    if args.fast_vrad || args.preset.is_some() {
+        opts.fast_vrad = args.effective_fast_vrad();
+    }
+    opts.reuse_cache |= args.effective_reuse_cache();
+    opts.export_vmf |= args.export_vmf;
+    opts.cloud_smooth_fade &= !args.no_cloud_smooth_fade;
+    opts.cull_hidden_faces &= !args.no_cull_hidden_faces;
+    opts.optimize_grass_snow &= !args.no_optimize_grass_snow;
+    opts.optimize_distant_foliage &= !args.no_optimize_distant_foliage;
+    opts.remove_sealed_cavities |= args.remove_sealed_cavities;
+    opts.seal_cut_boundaries |= args.seal_cut_boundaries;
+    opts.full_height |= args.full_height;
+    opts.multi_map |= args.multi_map;
 
-    let eff_name = args.effective_name_for_world(Some(&world_dir));
-    let eff_map = args.effective_map_for_world(Some(&world_dir));
-    let eff_cat = args.effective_category();
+    // Clap fills in defaults even when the flag was omitted. Keep saved values in that case.
+    macro_rules! copy_explicit {
+        ($($field:ident),+ $(,)?) => {
+            $(if explicit(stringify!($field)) {
+                opts.$field.clone_from(&args.$field);
+            })+
+        };
+    }
+    copy_explicit!(
+        dimension, output_dir, lighting_style, chunk_size, fog_mode, ao_strength, brightness,
+        saturation, water_mode, vertical_chunk_size, foliage_quality, tile_size,
+    );
+    if explicit("clouds") {
+        opts.cloud_mode = args.clouds.clone();
+    }
+    if explicit("view_distance") {
+        opts.view_distance_blocks = args.view_distance;
+    }
+    if explicit("foliage_distance") {
+        opts.foliage_distance_blocks = args.foliage_distance;
+    }
+    if explicit("profile") {
+        opts.optimization_profile = args.profile.clone();
+    }
+    if explicit("spawn_mode") {
+        opts.spawn.mode = match args.spawn_mode.as_str() {
+            "world" => spawn::SpawnMode::WorldSpawn,
+            "center" => spawn::SpawnMode::RegionCenter,
+            "auto" => spawn::SpawnMode::AutoSafe,
+            "custom" => spawn::SpawnMode::Custom,
+            _ => spawn::SpawnMode::PlayerLast,
+        };
+    }
+    if let [x, y, z] = args.spawn_pos.as_slice() {
+        opts.spawn.custom_mc = Some([*x, *y, *z]);
+    }
+    if explicit("spawn_yaw") {
+        opts.spawn.yaw = args.spawn_yaw;
+    }
 
     let mut cli_filter = filter::BlockFilterConfig {
         exclude_ids: args.exclude_blocks.clone(),
@@ -2682,127 +2768,15 @@ fn main() {
         }
     }
     for raw_rep in &args.replace_blocks {
-        match filter::parse_replacement_rule(raw_rep) {
-            Ok(rule) => cli_filter.replacements.push(rule),
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                std::process::exit(2);
-            }
-        }
+        cli_filter.replacements.push(filter::parse_replacement_rule(raw_rep)?);
     }
-    let cli_spawn = spawn::SpawnConfig {
-        mode: match args.spawn_mode.as_str() {
-            "world" => spawn::SpawnMode::WorldSpawn,
-            "center" => spawn::SpawnMode::RegionCenter,
-            "auto" => spawn::SpawnMode::AutoSafe,
-            "custom" => spawn::SpawnMode::Custom,
-            _ => spawn::SpawnMode::PlayerLast,
-        },
-        custom_mc: if args.spawn_pos.len() == 3 {
-            Some([args.spawn_pos[0], args.spawn_pos[1], args.spawn_pos[2]])
-        } else {
-            None
-        },
-        yaw: args.spawn_yaw,
-        pitch: 0.0,
-    };
+    if !cli_filter.is_empty() {
+        opts.block_filter = cli_filter;
+    }
+    Ok(opts)
+}
 
-    let opts = if let Some(ref proj_path) = args.project {
-        match project::McgmProject::load_from_file(proj_path) {
-            Ok((proj, pwarns)) => {
-                for w in pwarns {
-                    eprintln!("[Project] Warning: {}", w);
-                }
-                let mut o = proj.to_pipeline_options(proj_path.parent());
-                if !cli_filter.is_empty() {
-                    o.block_filter = cli_filter;
-                }
-                if args.world.is_some() {
-                    o.world_dir = world_dir;
-                }
-                if !args.coords.is_empty() {
-                    o.coords = coords;
-                }
-                if args.map.is_some() {
-                    o.map_name = eff_map;
-                }
-                if args.debug_log.is_some() {
-                    o.debug_log = args.debug_log.clone();
-                }
-                if args.config.is_some() {
-                    o.config_path = args.config.clone();
-                }
-                if args.no_import_to_gmod {
-                    o.import_to_gmod = false;
-                } else if args.import_to_gmod {
-                    o.import_to_gmod = true;
-                }
-                o
-            }
-            Err(e) => {
-                eprintln!("Error loading project: {}", e);
-                std::process::exit(2);
-            }
-        }
-    } else {
-        let explicit_chunk_size = if matches.value_source("chunk_size")
-            == Some(clap::parser::ValueSource::CommandLine)
-        {
-            args.chunk_size
-        } else {
-            0
-        };
-        PipelineOptions {
-            world_dir,
-            coords,
-            dimension: args.dimension.clone(),
-            name: eff_name,
-            category: eff_cat,
-            map_name: eff_map,
-            output_dir: args.output_dir.clone(),
-            config_path: args.config.clone(),
-            import_to_gmod: args.effective_import_to_gmod(),
-            export_vmf: args.export_vmf,
-            lighting_style: args.lighting_style.clone(),
-            hq_light: args.effective_hq_light(),
-            resource_packs: args.pack_selection(),
-            strict: args.strict,
-            fast_vrad: args.effective_fast_vrad(),
-            mc_physics: eff_mc_physics,
-            force_vmf_brushes: args.effective_vmf_brushes(),
-            scale: args.effective_scale(tools.scale_factor),
-            chunk_size: explicit_chunk_size,
-            max_workers: args.max_workers.unwrap_or(0),
-            max_convex: args.max_convex.unwrap_or(0),
-            reuse_cache: args.effective_reuse_cache(),
-            cancel_flag: None,
-            debug_log: args.debug_log.clone(),
-            mod_snapshot: args.mod_snapshot.clone(),
-            cloud_mode: args.clouds.clone(),
-            fog_mode: args.fog_mode.clone(),
-            view_distance_blocks: args.view_distance,
-            cloud_smooth_fade: !args.no_cloud_smooth_fade,
-            cull_hidden_faces: !args.no_cull_hidden_faces,
-            optimize_grass_snow: !args.no_optimize_grass_snow,
-            optimize_distant_foliage: !args.no_optimize_distant_foliage,
-            foliage_distance_blocks: args.foliage_distance,
-            remove_sealed_cavities: args.remove_sealed_cavities,
-            ao_strength: args.ao_strength,
-            brightness: args.brightness,
-            saturation: args.saturation,
-            block_filter: cli_filter,
-            spawn: cli_spawn,
-            optimization_profile: args.profile.clone(),
-            water_mode: args.water_mode.clone(),
-            vertical_chunk_size: args.vertical_chunk_size,
-            seal_cut_boundaries: args.seal_cut_boundaries,
-            foliage_quality: args.foliage_quality.clone(),
-            full_height: args.full_height,
-            multi_map: args.multi_map,
-            tile_size: args.tile_size,
-        }
-    };
-
+fn run_cli_export(args: &CliArgs, opts: PipelineOptions) {
     if args.analyze {
         let code = match anvil::analysis::analyze(&opts) {
             Ok(report) => {

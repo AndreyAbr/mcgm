@@ -6676,6 +6676,78 @@ mod suite {
     }
 
     #[test]
+    fn project_cli_keeps_saved_settings_except_for_explicit_overrides() {
+        use crate::project::McgmProject;
+        use clap::{CommandFactory, FromArgMatches};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.mcgmproj");
+        let project = McgmProject {
+            world_path: dir.path().to_string_lossy().into_owned(),
+            dimension: "nether".into(),
+            import_to_gmod: false,
+            lighting_style: "night".into(),
+            hq_light: true,
+            brightness: 1.4,
+            scale: 24.0,
+            chunk_size: 64,
+            spawn: crate::spawn::SpawnConfig {
+                mode: crate::spawn::SpawnMode::MapPick,
+                custom_mc: Some([1.5, 65.0, 3.5]),
+                pitch: 10.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        project.save_to_file(&path).unwrap();
+        let resolve = |flags: &[&str]| {
+            let args = ["mcgm", "--project", path.to_str().unwrap()];
+            let matches = CliArgs::command()
+                .try_get_matches_from(args.into_iter().chain(flags.iter().copied()))
+                .unwrap();
+            let cli = CliArgs::from_arg_matches(&matches).unwrap();
+            crate::cli_pipeline_options(&cli, &matches).unwrap()
+        };
+        assert_eq!(McgmProject::from_pipeline_options(&resolve(&[])), project);
+        let opts = resolve(&[
+            "--strict", "--full-height", "--world", "another-world", "--dimension", "overworld",
+            "--output-dir", "result", "--lighting-style", "bright", "--preset", "preview",
+            "--no-resource-packs", "--no-mc-physics", "--brightness", "1", "--spawn-yaw", "180",
+        ]);
+        assert!(!opts.import_to_gmod && !opts.mc_physics);
+        assert!(opts.strict && opts.full_height);
+        assert!(opts.fast_vrad && !opts.hq_light && opts.reuse_cache);
+        assert_eq!(opts.world_dir, std::path::Path::new("another-world"));
+        assert_eq!(opts.output_dir, std::path::Path::new("result"));
+        assert_eq!(opts.dimension, "overworld");
+        assert_eq!(opts.lighting_style, "bright");
+        assert_eq!(opts.brightness, 1.0);
+        assert_eq!(opts.resource_packs, Some(Vec::new()));
+        assert_eq!(opts.spawn.yaw, 180.0);
+        assert_eq!(opts.spawn.custom_mc, project.spawn.custom_mc);
+        assert_eq!(opts.spawn.pitch, project.spawn.pitch);
+        assert_eq!((opts.chunk_size, opts.scale), (64, 24.0));
+        assert!(resolve(&["--import-to-gmod"]).import_to_gmod);
+        assert!(!resolve(&["--import-to-gmod", "--no-import-to-gmod"]).import_to_gmod);
+    }
+
+    #[test]
+    fn standalone_cli_keeps_derived_names_and_adaptive_chunk_size() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let matches = CliArgs::command().try_get_matches_from([
+            "mcgm", "--world", "my_world", "--scale", "42", "--coords", "-1", "0", "0", "5", "6", "7",
+        ]).unwrap();
+        let args = CliArgs::from_arg_matches(&matches).unwrap();
+        let opts = crate::cli_pipeline_options(&args, &matches).unwrap();
+        assert!(opts.import_to_gmod && opts.mc_physics);
+        assert_eq!(opts.name, "my_world");
+        assert_eq!(opts.map_name, "gm_my_world");
+        assert_eq!((opts.chunk_size, opts.scale), (0, 42.0));
+        assert_eq!(opts.coords.min_x, -1);
+    }
+
+    #[test]
     fn test_gui_launch_explicit_cli_overrides_pipeline_options() {
         use crate::gui::{resolve_gui_pipeline_options, PersistedGuiState};
         use clap::{CommandFactory, FromArgMatches};
