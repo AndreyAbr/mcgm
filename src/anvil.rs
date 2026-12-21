@@ -3236,99 +3236,13 @@ pub fn read_world_light_volume(
     let sz = coords.size_z();
     let mut data_allocated = false;
 
-    let min_cx = coords.min_x.div_euclid(16);
-    let max_cx = coords.max_x.div_euclid(16);
-    let min_cz = coords.min_z.div_euclid(16);
-    let max_cz = coords.max_z.div_euclid(16);
     let min_sy = coords.min_y.div_euclid(16);
     let max_sy = coords.max_y.div_euclid(16);
 
     for mca_path in &mca_paths {
-        let Ok(mut file) = std::fs::File::open(mca_path) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        let file_len = meta.len() as usize;
-        if file_len < 8192 {
-            continue;
-        }
-        let fname = mca_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let parts: Vec<&str> = fname.split('.').collect();
-        if parts.len() != 3 {
-            continue;
-        }
-        let (Ok(rx), Ok(rz)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) else {
-            continue;
-        };
-        let mut header = [0u8; 4096];
-        if file.read_exact(&mut header).is_err() {
-            continue;
-        }
-        let mut target_slots = Vec::new();
-        for lcz in 0..32 {
-            let gcz = rz * 32 + lcz;
-            if gcz < min_cz || gcz > max_cz {
-                continue;
-            }
-            for lcx in 0..32 {
-                let gcx = rx * 32 + lcx;
-                if gcx < min_cx || gcx > max_cx {
-                    continue;
-                }
-                let h_off = ((lcx + lcz * 32) as usize) * 4;
-                let offset_sectors = ((header[h_off] as usize) << 16)
-                    | ((header[h_off + 1] as usize) << 8)
-                    | (header[h_off + 2] as usize);
-                let sector_count = header[h_off + 3] as usize;
-                if offset_sectors < 2 || sector_count == 0 {
-                    continue;
-                }
-                let byte_off = offset_sectors * 4096;
-                if byte_off + 5 > file_len {
-                    continue;
-                }
-                target_slots.push((byte_off, sector_count, gcx, gcz));
-            }
-        }
-        target_slots.sort_unstable_by_key(|&(off, _, _, _)| off);
-        let region_dir = mca_path.parent();
-        let mut debuf = Vec::with_capacity(64 * 1024);
-
-        for (byte_off, sector_count, gcx, gcz) in target_slots {
-            let max_bytes = (sector_count * 4096).min(file_len - byte_off);
-            let mut hdr = [0u8; 5];
-            if file.seek(SeekFrom::Start(byte_off as u64)).is_err()
-                || file.read_exact(&mut hdr).is_err()
-            {
-                continue;
-            }
-            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-            if len == 0 || len > max_bytes - 4 {
-                continue;
-            }
-            let comp_type = hdr[4];
-            let ok = if (comp_type & 0x80) != 0 {
-                region_dir
-                    .and_then(|rd| std::fs::read(rd.join(format!("c.{}.{}.mcc", gcx, gcz))).ok())
-                    .is_some_and(|ext_bytes| {
-                        decompress_chunk_payload_into(comp_type & 0x7F, &ext_bytes, &mut debuf)
-                    })
-            } else {
-                let mut buf = vec![0u8; len - 1];
-                if file.read_exact(&mut buf).is_err() {
-                    false
-                } else {
-                    decompress_chunk_payload_into(comp_type, &buf, &mut debuf)
-                }
-            };
-            if !ok {
-                continue;
-            }
-            let Ok(root) = fastnbt::from_bytes::<LightChunkRootNbt>(&debuf) else {
-                continue;
-            };
+        // A missing light payload is recoverable. The mesher reconstructs missing light.
+        let decode = |bytes: &[u8]| fastnbt::from_bytes::<LightChunkRootNbt>(bytes).ok();
+        let _ = visit_region_payloads(mca_path, Some(coords), &mut Vec::new(), decode, |gcx, gcz, root| {
             let (mut cx, mut cz, sections) = if let Some(lvl) = root.level {
                 (lvl.x_pos, lvl.z_pos, lvl.sections)
             } else {
@@ -3341,7 +3255,7 @@ pub fn read_world_light_volume(
             let xs = local_range(coords.min_x, coords.max_x, cx);
             let zs = local_range(coords.min_z, coords.max_z, cz);
             if xs.is_empty() || zs.is_empty() {
-                continue;
+                return true;
             }
 
             for sec in sections {
@@ -3397,7 +3311,8 @@ pub fn read_world_light_volume(
                     }
                 }
             }
-        }
+            true
+        });
     }
 
     Ok(vol)

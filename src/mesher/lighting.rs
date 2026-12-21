@@ -672,6 +672,52 @@ mod tests {
     }
 
     #[test]
+    fn filtered_emitters_do_not_leave_saved_block_light() {
+        use crate::filter::{apply_block_filters, parse_replacement_rule, BlockFilterConfig};
+
+        let world = tempfile::tempdir().unwrap();
+        let region = world.path().join("region");
+        std::fs::create_dir(&region).unwrap();
+        let mut mca = vec![0; 3 * 4096];
+        mca[..4].copy_from_slice(&[0, 0, 2, 1]);
+        mca[8192..8197].copy_from_slice(&[0, 0, 0, 1, 0x83]);
+        std::fs::write(region.join("r.0.0.mca"), mca).unwrap();
+        let mut block = vec![0i8; 2048];
+        block[0] = 0xDEu8 as i8; // torch at X=0, neighbor at X=1
+        let nbt = fastnbt::nbt!({
+            "sections": [{"Y": 0i8, "BlockLight": fastnbt::ByteArray::new(block)}]
+        });
+        std::fs::write(region.join("c.0.0.mcc"), fastnbt::to_bytes(&nbt).unwrap()).unwrap();
+
+        let opts = crate::PipelineOptions {
+            world_dir: world.path().to_owned(),
+            ..Default::default()
+        };
+        let mut filters = BlockFilterConfig {
+            exclude_ids: vec!["minecraft:stone".into()],
+            ..Default::default()
+        };
+        let mut grid = make_grid(2, 1, 1, &[((0, 0, 0), "minecraft:torch")]);
+        let stats = apply_block_filters(&mut grid, &filters);
+        let saved = opts.saved_lighting(grid.coords, opts.scale, &stats).unwrap().unwrap();
+        assert_eq!(saved.get_block(1, 0, 0), Some(13));
+
+        let mut replaced = grid.clone();
+        filters.replacements.push(parse_replacement_rule("torch -> stone").unwrap());
+        let stats = apply_block_filters(&mut replaced, &filters);
+        assert!(opts.saved_lighting(grid.coords, opts.scale, &stats).unwrap().is_none());
+
+        filters.exclude_ids.push("minecraft:torch".into());
+        let stats = apply_block_filters(&mut grid, &filters);
+        let saved = opts.saved_lighting(grid.coords, opts.scale, &stats).unwrap();
+        let (_, report, light) = select_lights_with_report(
+            &grid, &[false, false], vec![], [0.0; 3], opts.scale, true, saved.as_ref(),
+        );
+        assert!(report.used_fallback_block);
+        assert_eq!(light.data, [0xF0, 0xF0]);
+    }
+
+    #[test]
     fn test_boundary_light_never_out_of_bounds() {
         let grid = make_grid(4, 4, 4, &[((3, 3, 3), "minecraft:lava")]);
         let info = super::super::build_palette_cull_info(&grid.palette, &[false; 2]);

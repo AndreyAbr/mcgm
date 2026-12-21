@@ -193,6 +193,19 @@ impl PipelineOptions {
         }
         coords
     }
+
+    fn saved_lighting(
+        &self,
+        coords: WorldCoords,
+        scale: f64,
+        filters: &filter::FilterApplyStats,
+    ) -> Result<Option<anvil::AnvilLightVolume>, String> {
+        // Saved light describes the original emitters and occluders, before filtering.
+        if filters.removed_voxels > 0 || filters.replaced_voxels > 0 {
+            return Ok(None);
+        }
+        anvil::read_world_light_volume(&self.world_dir, &self.dimension, coords, scale).map(Some)
+    }
 }
 
 pub fn resolve_optimization_profile(
@@ -928,8 +941,8 @@ pub fn run_export_pipeline(
     );
     let mut assets = assets?;
     let (mut grid, issues) = grid_res?;
+    let fstats = filter::apply_block_filters(&mut grid, &opts.block_filter);
     if !opts.block_filter.is_empty() {
-        let fstats = filter::apply_block_filters(&mut grid, &opts.block_filter);
         emit!(
             5,
             &format!(
@@ -1012,13 +1025,8 @@ pub fn run_export_pipeline(
     };
     let origin_mc = compute_world_origin_mc(&grid);
     let parkour_markers = extract_parkour_markers(&grid, origin_mc, eff_scale);
-    let anvil_lights = match crate::anvil::read_world_light_volume(
-        &opts.world_dir,
-        &opts.dimension,
-        grid.coords,
-        eff_scale,
-    ) {
-        Ok(vol) => {
+    let anvil_lights = match opts.saved_lighting(grid.coords, eff_scale, &fstats) {
+        Ok(Some(vol)) => {
             emit!(
                 12,
                 &format!(
@@ -1032,6 +1040,10 @@ pub fn run_export_pipeline(
                 )
             );
             Some(vol)
+        }
+        Ok(None) => {
+            emit!(12, "[Lighting] Filters changed blocks. Recomputing light from voxels.");
+            None
         }
         Err(e) => {
             emit!(
