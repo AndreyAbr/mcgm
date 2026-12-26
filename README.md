@@ -2,6 +2,12 @@
 
 **mcgm** переносит участки миров Minecraft Java Edition в Garry’s Mod. Выберите область на карте мира, настройте высоту и освещение, затем соберите карту Source (`.bsp`) и аддон (`.gma`). Экспортёр использует текстуры установленного клиента Minecraft. Мод для Minecraft нужен только для выделения области в игре.
 
+## Версия 1.1
+
+[Выпуск 1.1](https://github.com/AndreyAbr/mcgm/releases/tag/v1.1.0) включает готовые файлы `mcgm.exe` и `mcgm-bridge-1.1.0.jar`. [Список изменений](CHANGELOG.md). Исходный код в репозитории и автоматических архивах GitHub соответствует версии 1.0.0.
+
+В версии 1.1 режим рельефа выбирается в настройках карты или через `--terrain-mode`. По умолчанию `auto` использует модели (`models`). Для экспорта рельефа брашами BSP укажите `--terrain-mode brushes`.
+
 ## Быстрый старт
 
 1. Скачайте [mcgm.exe для Windows 10/11 x64](https://github.com/AndreyAbr/mcgm/releases/latest/download/mcgm.exe) и сохраните его в отдельную папку с правом записи.
@@ -113,7 +119,7 @@
 
 Установка:
 1. Установите Minecraft `1.20.1` с Fabric Loader (`>=0.14.21`), Fabric API и Java 17+.
-2. Скачайте `mcgm-bridge-1.0.0.jar` из [Releases](https://github.com/AndreyAbr/mcgm/releases) (или соберите через `minecraft_mod\build.ps1`).
+2. Скачайте `mcgm-bridge-1.1.0.jar` из [Releases](https://github.com/AndreyAbr/mcgm/releases).
 3. Удалите прежнюю версию mcgm-bridge из папки модов и скопируйте новый файл в папку `mods/` вашего клиента (`%APPDATA%\.minecraft\mods\` или в `mods/` нужного инстанса Prism Launcher / MultiMC).
 4. После запуска нажмите `M` и при необходимости укажите путь к `mcgm.exe`.
 
